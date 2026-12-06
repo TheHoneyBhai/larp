@@ -189,6 +189,60 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
     tag(resource, pool, place_of(heap), bytes);
+    // Ours (Dec 6): by kind, for the largest kinds' line ([`kinds_line`]).
+    let key = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        format!("{} buffer {} MB", pool.name(), bytes >> 20)
+    } else {
+        format!(
+            "{} {}x{}x{} mips {} fmt {} flags {:#x}",
+            pool.name(),
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            desc.MipLevels,
+            desc.Format.0,
+            desc.Flags.0
+        )
+    };
+    let kind = {
+        let mut k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match k.iter().position(|(n, _, _)| *n == key) {
+            Some(at) => at,
+            None => {
+                k.push((key, 0, 0));
+                k.len() - 1
+            }
+        };
+        k[at].1 += 1;
+        k[at].2 += bytes;
+        at
+    };
+    // SAFETY: the tag just set, if it took: a `Tag` of ours under KEY.
+    let mut size = size_of::<*mut c_void>() as u32;
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    if unsafe { resource.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())) }.is_ok() && !raw.is_null() {
+        // SAFETY: GetPrivateData added a reference to our tag; set the kind and let that reference go.
+        unsafe {
+            (*raw.cast::<Tag>()).kind.store(kind as u32, Ordering::Relaxed);
+            Tag::release(raw);
+        }
+    } else {
+        let mut k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+        k[kind].1 -= 1;
+        k[kind].2 -= bytes;
+    }
+}
+
+/// Ours (Dec 6): committed resources by kind: description, count, bytes.
+static KINDS: std::sync::Mutex<Vec<(String, u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Ours (Dec 6): the largest kinds of committed resources on the card now.
+fn kinds_line() {
+    let k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut v: Vec<&(String, u64, u64)> = k.iter().filter(|e| e.1 > 0).collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.2));
+    let text: Vec<String> = v.iter().take(40).map(|(n, c, b)| format!("{c} x {n}: {} MB", b >> 20)).collect();
+    tracing::info!("memory by kind (committed, largest first): {}", text.join("; "));
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -225,7 +279,14 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
 fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+    let tag = Box::into_raw(Box::new(Tag {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        pool,
+        place,
+        bytes,
+        kind: AtomicU32::new(u32::MAX),
+    }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -251,6 +312,8 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    /// Ours (Dec 6): its entry in [`KINDS`], `u32::MAX` for none.
+    kind: AtomicU32,
 }
 
 #[repr(C)]
@@ -294,6 +357,14 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            let kind = tag.kind.load(Ordering::Relaxed);
+            if kind != u32::MAX {
+                let mut k = KINDS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(e) = k.get_mut(kind as usize) {
+                    e.1 = e.1.saturating_sub(1);
+                    e.2 = e.2.saturating_sub(tag.bytes);
+                }
+            }
         }
         left
     }
@@ -415,6 +486,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             .join(", ")
     };
     let card = a.total(Place::Card);
+    kinds_line();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {

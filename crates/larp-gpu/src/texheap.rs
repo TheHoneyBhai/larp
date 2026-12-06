@@ -62,8 +62,13 @@ unsafe extern "C" {
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
-pub(crate) const BLOCK: u64 = 64 << 20;
+/// such heaps. Ours (Dec 6): 16 MiB, not the allocator's default 64: a heap
+/// goes back only empty, and 64 MiB heaps held ~1 GB free in partly used
+/// heaps (the card ~430 MB over its budget); with 16 the card sat at it.
+/// `LARP_TEX_BLOCK_MB` (4 to 64) for a test.
+pub(crate) static BLOCK: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("LARP_TEX_BLOCK_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| (4..=64).contains(v)).unwrap_or(16) << 20
+});
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -85,7 +90,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), *BLOCK, &mut allocator).ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
@@ -94,7 +99,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                          layer's pools, a heap made while the card's budget allows",
-                        BLOCK >> 20
+                        *BLOCK >> 20
                     );
                     Some(allocator)
                 }
@@ -120,7 +125,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(*BLOCK);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
