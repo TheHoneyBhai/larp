@@ -420,11 +420,12 @@ pub(crate) fn released_counts() -> [u64; 2] {
 }
 
 /// How long a graphics pipeline goes without a draw before it is released:
-/// `LARP_PIPELINE_IDLE_S` seconds, 300 by default; 0 keeps every one.
+/// `LARP_PIPELINE_IDLE_S` seconds, 600 by default; 0 keeps every one. (Run 13,
+/// Dec 8: at 300, 398 of 707 released were made again within minutes.)
 fn idle_after() -> u32 {
     static S: OnceLock<u32> = OnceLock::new();
     *S.get_or_init(|| {
-        let s = std::env::var("LARP_PIPELINE_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300);
+        let s = std::env::var("LARP_PIPELINE_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600);
         tracing::info!(seconds = s, "pipelines: graphics pipelines no draw asked for in this long are released (0: never; LARP_PIPELINE_IDLE_S)");
         s
     })
