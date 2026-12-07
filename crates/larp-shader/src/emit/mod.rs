@@ -110,6 +110,8 @@ mod counted;
 pub mod host;
 mod lower;
 mod made;
+mod mesh_link;
+pub use mesh_link::{link_mesh, link_pixel, mesh_link_enabled, mesh_requires_link};
 mod own_bits;
 mod rect;
 mod sampler;

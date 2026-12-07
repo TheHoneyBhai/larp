@@ -418,6 +418,50 @@ impl Module {
         self.constant(ty, Const::Aggregate(ids))
     }
 
+    /// Ours (Dec 8, from Darner's `mesh_link`, GPL-3): after a mesh / pixel
+    /// signature was pruned (`super::mesh_link`), the signature ids of its
+    /// output stores and input loads take the elements' new numbers, and the
+    /// stores to outputs no reader takes (and loads of inputs gone) go. The
+    /// maps are by old id: the new id and the columns kept, or none.
+    pub(super) fn link_signature_ops(
+        &mut self,
+        vertices: &[Option<(u32, u8)>],
+        prims: &[Option<(u32, u8)>],
+        inputs: &[Option<(u32, u8)>],
+    ) {
+        let mut removed = vec![false; self.insts.len()];
+        for (id, drop_op) in removed.iter_mut().enumerate() {
+            let Op::Call(f, args) = &self.insts[id].op else { continue };
+            let name = &self.funcs[*f as usize].name;
+            let map = if name.starts_with("dx.op.storeVertexOutput.") {
+                vertices
+            } else if name.starts_with("dx.op.storePrimitiveOutput.") {
+                prims
+            } else if name.starts_with("dx.op.loadInput.") || name.starts_with("dx.op.attributeAtVertex.") {
+                inputs
+            } else {
+                continue;
+            };
+            if map.is_empty() {
+                continue;
+            }
+            let (Some(old), Some(column)) = (self.int_value(args[1]), self.int_value(args[3])) else { continue };
+            if let Some(&Some((new, width))) = map.get(old as usize)
+                && (column as u8) < width
+            {
+                let new = self.i32(new);
+                if let Op::Call(_, args) = &mut self.insts[id].op {
+                    args[1] = new;
+                }
+            } else {
+                *drop_op = true;
+            }
+        }
+        for block in &mut self.blocks {
+            block.body.retain(|&id| !removed[id as usize]);
+        }
+    }
+
     /// The value of an integer constant; `None` for anything else.
     pub fn int_value(&self, v: V) -> Option<i64> {
         match v {

@@ -921,16 +921,49 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
-        if mesh.is_some() {
+        if let Some(ms_shader) = mesh {
+            // Ours (Dec 8): oversized mesh outputs linked to this pipeline's
+            // pixel stage ([`mesh_linked`]).
+            let linked = mesh_linked(
+                ms_shader,
+                find("pixel").map(|ps| (ps.as_ref(), quad)),
+                quad_stage.as_deref(),
+            );
+            let bytecode = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            };
+            let (ms_code, ps_code, ms_bytes, ps_bytes) = match &linked {
+                Some(l) => {
+                    let ps_bytes = l.1.as_deref().unwrap_or(dxil(1));
+                    (bytecode(&l.0), if l.1.is_some() { bytecode(ps_bytes) } else { code(1) }, &l.0[..], ps_bytes)
+                }
+                None => (code(0), code(1), dxil(0), dxil(1)),
+            };
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+            let name = super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+            let pso = match mesh_pipeline(&host.device, &root, ms_code, ps_code, g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
                 Err(_) if super::blobs::passed_over() => return None,
+                // Ours: a linked pair the host refuses is made as translated.
+                Err(e) if linked.is_some() => {
+                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: the linked pair refused, made as translated");
+                    host.log_messages();
+                    let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
+                    match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+                        Ok(pso) => pso,
+                        Err(_) if super::blobs::passed_over() => return None,
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                            host.log_messages();
+                            return None;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
@@ -1349,6 +1382,66 @@ fn mesh_pipeline(
 /// description at.
 fn code_slice(t: Option<&Translated>) -> &[u8] {
     t.map_or(&[], |t| &t.host.dxil[..])
+}
+
+/// A mesh pipeline's linked pair: the mesh program's code, and the pixel
+/// program's where it was linked too (`larp_shader::emit::link_mesh`).
+type Linked = Arc<(Vec<u8>, Option<Vec<u8>>)>;
+
+/// Ours (Dec 8, Darner's `mesh_link` ported): a mesh program whose outputs
+/// pass D3D12's 32 KiB (the title's skinned characters among them) taken
+/// without the outputs this pipeline's pixel stage never reads, and the
+/// title's pixel program with its inputs to match. `mesh`: the mesh stage;
+/// `pixel`: the title's pixel stage and whether it runs its quad mask
+/// variant; `quad_stage`: the made quad mask pixel stage where the
+/// pipeline has none. None: no link asked for, or it failed (the pair as
+/// translated, which the driver takes). Made once per pair and kept.
+fn mesh_linked(mesh: &Shader, pixel: Option<(&Shader, bool)>, quad_stage: Option<&Shader>) -> Option<Linked> {
+    static MADE: LazyLock<std::sync::Mutex<HashMap<String, Option<Linked>>>> = LazyLock::new(Default::default);
+    static LINKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if !larp_shader::emit::mesh_link_enabled() {
+        return None;
+    }
+    let t = mesh.translated()?;
+    if t.replaced || !larp_shader::emit::mesh_requires_link(&t.host.dxil).unwrap_or(false) {
+        return None;
+    }
+    let key = match (pixel, quad_stage) {
+        (Some((ps, quad)), _) => format!("{} {} {quad}", mesh.hash, ps.hash),
+        (None, Some(q)) => format!("{} quad stage {}", mesh.hash, q.hash),
+        (None, None) => format!("{} depth only", mesh.hash),
+    };
+    if let Some(made) = MADE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return made.clone();
+    }
+    let link = || -> Result<Linked, String> {
+        let (pixel_code, own_pixel) = match (pixel, quad_stage) {
+            (Some((ps, quad)), _) => {
+                if ps.translated().is_some_and(|t| t.replaced) {
+                    return Err("the pixel program is a replacement".into());
+                }
+                let linked = larp_shader::emit::link_pixel(&ps.container, quad).map_err(|e| format!("pixel: {e}"))?;
+                (Some(linked.dxil.clone()), Some(linked.dxil))
+            }
+            (None, Some(q)) => (q.translated().map(|t| t.host.dxil.clone()), None),
+            (None, None) => (None, None),
+        };
+        let ms = larp_shader::emit::link_mesh(&mesh.container, pixel_code.as_deref()).map_err(|e| format!("mesh: {e}"))?;
+        Ok(Arc::new((ms.dxil, own_pixel)))
+    };
+    let made = match link() {
+        Ok(l) => {
+            let n = LINKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            tracing::info!(pair = %key, linked = n, "mesh link: outputs past 32 KiB pruned to what the pixel stage reads");
+            Some(l)
+        }
+        Err(error) => {
+            tracing::warn!(pair = %key, %error, "mesh link failed: the pair as translated");
+            None
+        }
+    };
+    MADE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, made.clone());
+    made
 }
 
 fn root_signature(
