@@ -19,8 +19,17 @@
 //! thread that needs one. The lists the card may still run hold their
 //! leases, and only those: that is what keeps an allocator from being reset
 //! under them, whichever thread recorded, submitted or landed them.
+//!
+//! **Idle ones go** (ours, Dec 7). A reset allocator keeps the memory its
+//! largest recording took, and the free ones are taken last-in first-out,
+//! so those at the bottom of the stack can sit unused for the whole run
+//! holding their peak: one free longer than [`IDLE`] is released
+//! ([`trim`], once a second), but for [`KEEP`] of each kind. The card's
+//! memory no pool names grew by 0.35-0.65 GB over 25-minute drives (Dec 6)
+//! and never fell; these are one candidate, counted in the memory line.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
@@ -101,8 +110,43 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+/// Allocators reset, with no list recorded from them, by kind, each with
+/// when it was put here (oldest first).
+static FREE: Mutex<[Vec<(Arc<Pooled>, Instant)>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+/// How long a free allocator is kept unused, and how many of each kind
+/// stay however long they wait ([`trim`]).
+const IDLE: Duration = Duration::from_secs(10);
+const KEEP: usize = 8;
+
+/// Allocators released by [`trim`] since the start.
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
+
+/// Releases the free allocators unused for longer than [`IDLE`], oldest
+/// first, but for [`KEEP`] of each kind (module comment). Safe: a free one
+/// was reset once no list the card may run was recorded from it, and no
+/// list or thread holds it. Once a second (`crate::hostmem` `second`).
+pub(crate) fn trim() {
+    let gone: Vec<Arc<Pooled>> = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        for kind in free.iter_mut() {
+            let old = kind.iter().take_while(|(_, at)| at.elapsed() > IDLE).count().min(kind.len().saturating_sub(KEEP));
+            gone.extend(kind.drain(..old).map(|(p, _)| p));
+        }
+        gone
+    };
+    // Released outside the lock: the driver's free of their memory.
+    TRIMMED.fetch_add(gone.len() as u64, Relaxed);
+    drop(gone);
+}
+
+/// For the memory line: allocators alive, of them free, and released by
+/// [`trim`] since the start.
+pub(crate) fn counts() -> [u64; 3] {
+    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
+    [COUNTS[ALIVE].load(Relaxed), free as u64, TRIMMED.load(Relaxed)]
+}
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
@@ -114,7 +158,7 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push((pooled, Instant::now()));
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -233,7 +277,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
 /// A reset allocator of `kind`, kept or made, taken by a thread (`taken`)
 /// or by one list alone.
 fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
-    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop();
+    let kept = FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].pop().map(|(p, _)| p);
     let pooled = match kept {
         Some(p) => p,
         None => {

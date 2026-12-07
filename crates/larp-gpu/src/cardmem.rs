@@ -238,7 +238,9 @@ static GOV: Mutex<Gov> = Mutex::new(Gov { over: 0, calm: 0, since_step: u32::MAX
 /// Seconds past the budget before a level is dropped; seconds between two
 /// drops; the least and most calm before a level is given back; how long
 /// a step back must hold to count as holding.
-const GOV_OVER: u32 = 3;
+/// 20 s: a last resort, after the empty heaps and idle allocators went back
+/// (the use passes the budget for a few seconds at a load and falls again).
+const GOV_OVER: u32 = 20;
 const GOV_BETWEEN: u32 = 8;
 const GOV_WAIT_LEAST: u32 = 120;
 const GOV_WAIT_MOST: u32 = 900;

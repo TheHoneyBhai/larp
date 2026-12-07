@@ -58,7 +58,18 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
-const HEAP: u64 = 128 << 20;
+/// Ours (Dec 7): 32 MiB, was 128. A heap goes back only empty, and the
+/// 128 MiB ones held 0.5 -> 0.9 GB free in partly used heaps over a
+/// 25-minute drive, part of what put the card past its budget for good
+/// (as the streamed textures' 64 MiB heaps did, `crate::texheap::BLOCK`).
+/// `LARP_BUF_HEAP_MB` (32 to 128) for a test.
+static HEAP_SIZE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("LARP_BUF_HEAP_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| (32..=128).contains(v)).unwrap_or(32)
+        << 20
+});
+fn heap_size() -> u64 {
+    *HEAP_SIZE
+}
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
@@ -95,7 +106,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == heap_size()
     }
 }
 
@@ -130,7 +141,7 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
+/// that a creation (a driver call for a whole heap) never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
@@ -167,7 +178,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     }
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: heap_size(),
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +205,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", heap_size());
+    crate::hostmem::heap_of_pieces(kind.place(), heap_size());
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +214,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if heap_size() > len {
+        free.insert(len, heap_size() - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: heap_size() - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -259,7 +270,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, heap_size());
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }

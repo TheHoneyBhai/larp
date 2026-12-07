@@ -123,10 +123,13 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+        // Ours (Dec 7): best fit, so pieces pack into the fullest heaps and the others empty and go
+        // back (a heap is freed only empty; 0.5-0.8 GB sat free in part-used heaps on long drives).
+        const auto fit = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        in.Flags = (D3D12MA::ALLOCATION_FLAGS)(fit | (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE));
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_NONE;
+            in.Flags = fit;
             hr = heaps->allocator->AllocateMemory(&in, info, &piece);
             *how = 1;
         }

@@ -451,12 +451,14 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    // Ours: idle command allocators released whatever the log level.
+    crate::allocators::trim();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    // Ours: the card memory supervisor (needs this line's DEBUG level).
+    // Ours: the card memory supervisor (off by default; needs this line's DEBUG level).
     crate::cardmem::govern(groups.map_or(0, |[_, shared]| shared[1]));
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
@@ -489,18 +491,23 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     };
     let card = a.total(Place::Card);
     kinds_line();
+    let alloc = crate::allocators::counts();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
                  use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
-                 pipelines, descriptor heaps): {}",
+                 pipelines, descriptor heaps, command allocators): {}; command allocators {} alive, {} of them free, \
+                 {} released idle since the start",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                (own[1] as i64 - card as i64) / (1 << 20),
+                alloc[0],
+                alloc[1],
+                alloc[2]
             )
         },
     );
