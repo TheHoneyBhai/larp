@@ -26,7 +26,7 @@ use super::{Pick, QUEUED, state};
 const BUNDLE: &[(&str, f64)] = &[
     // Model detail distance and tiny objects: fewer and lighter draws (the
     // fights are draw / mesh bound).
-    ("lod_scale", 0.5),
+    ("object_detail_distance", 0.5),
     ("small_cull_threshold", 2.0),
     ("tessellation", 0.0),
     ("pom_quality", 0.0),
