@@ -187,6 +187,16 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// Ours (Dec 8): `LARP_STREAM_AUTO=0` turns the automatic third off (the
+/// title's own pool stands). On the 5060 it lowers the title's pool 6236 ->
+/// 2375 MB: 17 million refusals a minute, characters and props sometimes at
+/// their coarse LOD for seconds, but play felt smoother to Husnain, so it
+/// stays on; a middle size is tried with options.ini `stream_budget`.
+fn auto_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STREAM_AUTO").as_deref() != Ok("0"))
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -232,6 +242,10 @@ fn lower_budget() {
     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
+    if asked == 0 && !auto_on() {
+        tracing::info!("streamed memory: the title's own pool budget stands (the automatic third is off: LARP_STREAM_AUTO=0)");
+        return;
+    }
     let asked = auto_stream_budget(asked, process, physical);
     if asked == 0 {
         return;
