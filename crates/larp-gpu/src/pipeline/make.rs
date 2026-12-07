@@ -455,36 +455,71 @@ pub(crate) fn release_idle() {
                     grave.drain(..n).collect()
                 };
                 drop(freed);
+                // A test's release on demand ([`triggered`]): every one idle
+                // that long, however many.
+                if let Some(seconds) = triggered() {
+                    let released = release_pass(now, seconds, u64::MAX);
+                    tracing::info!(idle_s = seconds, released, "pipelines: released on demand (LARP_PIPELINE_TRIGGER)");
+                }
                 if now % 10 != 0 {
                     continue;
                 }
-                let watched: Vec<Arc<Pending>> = {
-                    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
-                    asked.retain(|w| w.strong_count() > 0);
-                    asked.iter().filter_map(std::sync::Weak::upgrade).collect()
-                };
-                let mut released = 0u64;
-                for p in watched {
-                    if released >= 300 {
-                        break;
-                    }
-                    if now.saturating_sub(p.used.load(Ordering::Relaxed)) < idle || p.lasting() {
-                        continue;
-                    }
-                    // Under the queue's lock, where an ask queues ([`start`]).
-                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(made) = p.made.take_made() {
-                        p.released.store(true, Ordering::Relaxed);
-                        p.dropped_once.store(true, Ordering::Relaxed);
-                        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
-                        GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, Buried(made)));
-                        released += 1;
-                    }
-                }
-                RELEASED_IDLE.fetch_add(released, Ordering::Relaxed);
+                release_pass(now, idle, 300);
             }
         });
     });
+}
+
+/// Releases up to `cap` graphics pipelines no draw asked for in `idle`
+/// seconds; how many.
+fn release_pass(now: u32, idle: u32, cap: u64) -> u64 {
+    let watched: Vec<Arc<Pending>> = {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        asked.retain(|w| w.strong_count() > 0);
+        asked.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut released = 0u64;
+    for p in watched {
+        if released >= cap {
+            break;
+        }
+        if now.saturating_sub(p.used.load(Ordering::Relaxed)) < idle || p.lasting() {
+            continue;
+        }
+        // Under the queue's lock, where an ask queues ([`start`]).
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = p.made.take_made() {
+            p.released.store(true, Ordering::Relaxed);
+            p.dropped_once.store(true, Ordering::Relaxed);
+            p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+            GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, Buried(made)));
+            released += 1;
+        }
+    }
+    RELEASED_IDLE.fetch_add(released, Ordering::Relaxed);
+    released
+}
+
+/// Ours (Dec 8), for tests: `LARP_PIPELINE_TRIGGER` names a file; each time
+/// it is written (its modified time changes) its number, seconds (60 if
+/// none), asks for a release of every pipeline idle that long, now.
+fn triggered() -> Option<u32> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static SEEN: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+    let path = PATH.get_or_init(|| std::env::var_os("LARP_PIPELINE_TRIGGER").map(Into::into)).as_ref()?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let first = seen.is_none();
+    if *seen == Some(modified) {
+        return None;
+    }
+    *seen = Some(modified);
+    // A file there before the start is only its baseline.
+    if first {
+        return None;
+    }
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    Some(text.trim().parse().unwrap_or(60))
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
