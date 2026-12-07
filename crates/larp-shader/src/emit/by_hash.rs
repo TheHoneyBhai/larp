@@ -324,6 +324,12 @@ const ORDERED_VIEWS: &[u64] = include!("by_hash/ordered_views.rs");
 /// the driver refuses: with the entries.
 const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 
+/// Ours (Dec 6, a trial): programs whose scalar buffer loads from raw views (`s_buffer_load_dwordx2`
+/// .. `x16` through an SRV) are emitted as loads of up to four dwords each, as the console's one
+/// instruction reads them, instead of one `rawBufferLoad` a dword (`lower::Lower::smem`). PIX on
+/// the Series X street frame: 141 of the 162 loads of the hottest mesh program were single dwords.
+const WIDE_CONSTANTS: &[u64] = include!("by_hash/wide_constants.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -345,6 +351,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// [`WIDE_CONSTANTS`].
+    pub wide_constants: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -365,7 +373,27 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        // Every program since Dec 6 (the 10-program trial gave +10-17% fps at equal draws and
+        // validated); the list stays as the trial's record.
+        wide_constants: WIDE_CONSTANTS.contains(&h) || wide_for_all(h),
     }
+}
+
+/// Wide constant loads for every program, unless `LARP_WIDE_CONSTANTS=0` (none past the trial
+/// list) or the program's hash is in `LARP_NARROW_CONSTANTS` (comma list): the switch to find a
+/// program the wide loads change.
+fn wide_for_all(h: u64) -> bool {
+    static SET: std::sync::OnceLock<(bool, Vec<u64>)> = std::sync::OnceLock::new();
+    let (all, narrow) = SET.get_or_init(|| {
+        let all = std::env::var("LARP_WIDE_CONSTANTS").map_or(true, |v| v.trim() != "0");
+        let narrow = std::env::var("LARP_NARROW_CONSTANTS")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| u64::from_str_radix(s.trim(), 16).ok())
+            .collect();
+        (all, narrow)
+    });
+    *all && !narrow.contains(&h)
 }
 
 thread_local! {
@@ -381,6 +409,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             uint_buffer: None,
+            wide_constants: true,
         }) };
 }
 
@@ -503,7 +532,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, uint_buffer,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            uint_buffer,
+            wide_constants,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -523,6 +561,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             f.u64(u64::from(user_data));
             f.u32(dword);
         }
+        f.bool(wide_constants);
         any = true;
     }
     if idle_lds_reads_of(h) {

@@ -8352,7 +8352,35 @@ impl<'a> Lower<'a> {
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
             let mut raw = Vec::new();
-            for k in 0..count {
+            if super::by_hash::current_lowering().wide_constants {
+                // [`super::by_hash::WIDE_CONSTANTS`]: up to four dwords a load
+                for first in (0..count).step_by(4) {
+                    let b = self.cur;
+                    let n = (count - first).min(4);
+                    let off = self.s.m.i32(4 * first);
+                    let a = self.s.m.bin(b, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8((1u8 << n) - 1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    for k in 0..n {
+                        let x = self.s.m.extract(b, r, k);
+                        let x = self.as_int(x);
+                        raw.push((x, zero));
+                    }
+                }
+            }
+            for k in (0..count).filter(|_| !super::by_hash::current_lowering().wide_constants) {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
@@ -8396,6 +8424,34 @@ impl<'a> Lower<'a> {
             let h = self.handle(site, src, false, (11, 0))?;
             // The bytes the host's raw view begins early by (`view_shift`).
             let shift = self.view_shift(src)?;
+            if super::by_hash::current_lowering().wide_constants {
+                // [`super::by_hash::WIDE_CONSTANTS`]: up to four dwords a load
+                for first in (0..count).step_by(4) {
+                    let n = (count - first).min(4);
+                    let off = self.s.m.i32(4 * first);
+                    let a = self.s.m.bin(c, Bin::Add, addr, off);
+                    let a = match shift {
+                        Some(shift) => self.shifted(a, shift),
+                        None => a,
+                    };
+                    let mask = self.s.m.i8((1u8 << n) - 1);
+                    let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+                    let r = self.s.op(
+                        c,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h, a, u, mask, al],
+                    );
+                    for k in 0..n {
+                        let x = self.s.m.extract(c, r, k);
+                        let x = self.as_int(x);
+                        self.write(inst, Reg::S(code + (first + k) as u8), x, None);
+                    }
+                }
+                return Ok(());
+            }
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
