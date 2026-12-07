@@ -440,7 +440,7 @@ fn title_wc_heap_use() -> Option<[u64; 3]> {
 }
 
 /// How often the line is written.
-const EVERY: Duration = Duration::from_secs(30);
+const EVERY: Duration = Duration::from_secs(10); // ours, Dec 6: was 30 s
 
 /// When the line was last written, in milliseconds from [`START`]; whether
 /// the card's use was above its budget at the last look.
@@ -456,12 +456,17 @@ pub(crate) fn second() {
     // Ours (Dec 7): streamed textures moved out of nearly empty heaps on a
     // thread of their own (`crate::mips::packer`), whatever the log level.
     crate::mips::packer();
-    if !tracing::enabled!(tracing::Level::DEBUG) { return; }
+    // Ours (Dec 8): host pipelines no draw asked for in minutes released (their code's room on
+    // the card is used again by the driver for the next ones).
+    crate::pipeline::release_idle();
+    // Ours: the line at INFO (a release build logs no debug); its locks are taken once a line
+    // (every [`EVERY`]), not each second.
+    if !tracing::enabled!(tracing::Level::INFO) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
-    // Ours: the card memory supervisor (off by default; needs this line's DEBUG level).
+    // Ours: the card memory supervisor (off by default).
     crate::cardmem::govern(groups.map_or(0, |[_, shared]| shared[1]));
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
@@ -500,6 +505,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     // through play; host pipelines (their shader code on the card) are one
     // suspect, never released.
     let pipes = crate::pipeline::host_counts();
+    let released = crate::pipeline::released_counts();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
@@ -509,7 +515,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                  pipelines, descriptor heaps, command allocators): {}; command allocators {} alive, {} of them free, \
                  {} released idle since the start; streamed textures moved into fuller heaps since the start {} ({} \
                  MB), moves stopped for no room {}, given up as no fuller {}, made and thrown away {}; host pipelines \
-                 since the start: {} made, {} loaded",
+                 since the start: {} made, {} loaded, {} released idle, {} of them made again",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
@@ -524,7 +530,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 moves[3],
                 moves[4],
                 pipes[0],
-                pipes[1]
+                pipes[1],
+                released[0],
+                released[1]
             )
         },
     );

@@ -47,7 +47,11 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
-    made: OnceLock<Option<HostPipeline>>,
+    made: Made,
+    /// Ours (Dec 8): the second ([`TICK`]) a draw last asked for it; whether
+    /// it was released as idle since ([`release_idle`]) and not made again.
+    used: AtomicU32,
+    released: AtomicBool,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -97,7 +101,9 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: Made::new(),
+            used: AtomicU32::new(0),
+            released: AtomicBool::new(false),
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -118,7 +124,9 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
-            made: OnceLock::new(),
+            made: Made::new(),
+            used: AtomicU32::new(0),
+            released: AtomicBool::new(false),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
@@ -254,6 +262,9 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             let prev = kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
+            if self.released.swap(false, Ordering::Relaxed) {
+                MADE_AGAIN.fetch_add(1, Ordering::Relaxed);
+            }
             if (keep_drawn || keep_quad || world) && made.is_some() && (prev + 1).is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
                 refresh_drawn_commit_guard();
             }
@@ -324,6 +335,155 @@ impl Pending {
             .collect();
         named.join(", ")
     }
+}
+
+/// Ours (Dec 8): a `OnceLock<Option<HostPipeline>>` that can be emptied
+/// again ([`release_idle`]). NVIDIA's driver puts a pipeline's code on the
+/// card at its first draw and keeps that room when the pipeline is released,
+/// but makes the next pipelines in it (Dec 8 test: 2,000 drawn = +56 MB,
+/// released, 2,000 new ones drawn = +0 MB). A session draws with thousands
+/// (run 11: the card's memory in no pool rose 116 MB with 497 more
+/// pipelines), all kept: released when idle, the room stays at what the
+/// pipelines of the last minutes take.
+///
+/// What [`Made::get`] lends stays valid for [`GRACE_S`] seconds after
+/// [`Made::take_made`] (it lies in [`GRAVE`] meanwhile): a reference lives
+/// for one draw's recording, and a command list keeps the pipeline object
+/// itself until the card has run it (`HostList::keep`).
+pub(crate) struct Made(std::sync::atomic::AtomicPtr<Option<HostPipeline>>);
+
+impl Made {
+    const fn new() -> Self {
+        Made(std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
+    }
+
+    /// As `OnceLock::get`.
+    pub(crate) fn get(&self) -> Option<&Option<HostPipeline>> {
+        let at = self.0.load(Ordering::Acquire);
+        // SAFETY: non-null, a box `set` leaked; freed only by `Drop` or
+        // `GRACE_S` after `take_made` (see the type).
+        unsafe { at.as_ref() }
+    }
+
+    /// As `OnceLock::set`: the first value stays.
+    pub(crate) fn set(&self, value: Option<HostPipeline>) -> Result<(), Option<HostPipeline>> {
+        let boxed = Box::into_raw(Box::new(value));
+        match self.0.compare_exchange(std::ptr::null_mut(), boxed, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            // SAFETY: `boxed` was not stored; it is ours alone.
+            Err(_) => Err(*unsafe { Box::from_raw(boxed) }),
+        }
+    }
+
+    /// Empties it if it holds a made pipeline (not one that could not be
+    /// made): the box, for [`GRAVE`].
+    fn take_made(&self) -> Option<Box<Option<HostPipeline>>> {
+        let at = self.0.load(Ordering::Acquire);
+        // SAFETY: as in `get`.
+        if !unsafe { at.as_ref() }.is_some_and(Option::is_some) {
+            return None;
+        }
+        self.0.compare_exchange(at, std::ptr::null_mut(), Ordering::AcqRel, Ordering::Acquire).ok()?;
+        // SAFETY: taken out of the slot just now: no other owner.
+        Some(unsafe { Box::from_raw(at) })
+    }
+}
+
+impl Drop for Made {
+    fn drop(&mut self) {
+        let at = *self.0.get_mut();
+        if !at.is_null() {
+            // SAFETY: the slot's own box; the slot is going away.
+            drop(unsafe { Box::from_raw(at) });
+        }
+    }
+}
+
+/// Released pipelines, kept [`GRACE_S`] seconds before they are freed (by
+/// the second they were released in).
+struct Buried(#[allow(dead_code)] Box<Option<HostPipeline>>);
+// SAFETY: D3D12 objects are free-threaded (as for `Pending`).
+unsafe impl Send for Buried {}
+static GRAVE: Mutex<VecDeque<(u32, Buried)>> = Mutex::new(VecDeque::new());
+const GRACE_S: u32 = 30;
+
+/// Seconds since [`release_idle`]'s thread started; graphics pipelines a
+/// draw has asked for (watched); released as idle, and made again since.
+static TICK: AtomicU32 = AtomicU32::new(0);
+static ASKED: Mutex<Vec<std::sync::Weak<Pending>>> = Mutex::new(Vec::new());
+static RELEASED_IDLE: AtomicU64 = AtomicU64::new(0);
+static MADE_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// Released as idle, and made again, since the start.
+pub(crate) fn released_counts() -> [u64; 2] {
+    [RELEASED_IDLE.load(Ordering::Relaxed), MADE_AGAIN.load(Ordering::Relaxed)]
+}
+
+/// How long a graphics pipeline goes without a draw before it is released:
+/// `LARP_PIPELINE_IDLE_S` seconds, 300 by default; 0 keeps every one.
+fn idle_after() -> u32 {
+    static S: OnceLock<u32> = OnceLock::new();
+    *S.get_or_init(|| {
+        let s = std::env::var("LARP_PIPELINE_IDLE_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(300);
+        tracing::info!(seconds = s, "pipelines: graphics pipelines no draw asked for in this long are released (0: never; LARP_PIPELINE_IDLE_S)");
+        s
+    })
+}
+
+/// Ours (Dec 8): starts, once, the thread that every second frees the
+/// released pipelines past their grace and every 10 s releases the graphics
+/// pipelines no draw asked for in [`idle_after`] seconds (at most 300 at a
+/// time): the next draw with one makes it again from its blob, in
+/// milliseconds, and waits for it in full (`dropped_once`). Off the
+/// presentation thread: a release is the driver's work.
+pub(crate) fn release_idle() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let idle = idle_after();
+        if idle == 0 {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("larp idle pipelines".into()).spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = TICK.fetch_add(1, Ordering::Relaxed) + 1;
+                // Freed outside the grave's lock.
+                let freed: Vec<(u32, Buried)> = {
+                    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
+                    let n = grave.iter().take_while(|(at, _)| now.wrapping_sub(*at) >= GRACE_S).count();
+                    grave.drain(..n).collect()
+                };
+                drop(freed);
+                if now % 10 != 0 {
+                    continue;
+                }
+                let watched: Vec<Arc<Pending>> = {
+                    let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+                    asked.retain(|w| w.strong_count() > 0);
+                    asked.iter().filter_map(std::sync::Weak::upgrade).collect()
+                };
+                let mut released = 0u64;
+                for p in watched {
+                    if released >= 300 {
+                        break;
+                    }
+                    if now.saturating_sub(p.used.load(Ordering::Relaxed)) < idle || p.lasting() {
+                        continue;
+                    }
+                    // Under the queue's lock, where an ask queues ([`start`]).
+                    let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(made) = p.made.take_made() {
+                        p.released.store(true, Ordering::Relaxed);
+                        p.dropped_once.store(true, Ordering::Relaxed);
+                        p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                        GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, Buried(made)));
+                        released += 1;
+                    }
+                }
+                RELEASED_IDLE.fetch_add(released, Ordering::Relaxed);
+            }
+        });
+    });
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
@@ -638,7 +798,15 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            // Ours: watched for idleness from now on ([`release_idle`]).
+            ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(p));
         }
+    }
+    // Ours: the second it was last asked for ([`release_idle`]); written only
+    // when it changes, so the draws of one second share the cache line.
+    let tick = TICK.load(Ordering::Relaxed);
+    if p.used.load(Ordering::Relaxed) != tick {
+        p.used.store(tick, Ordering::Relaxed);
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);

@@ -606,6 +606,18 @@ pub(crate) fn host_counts() -> [u64; 4] {
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
 
+/// Ours (Dec 8): graphics pipelines released because no draw asked for them in
+/// minutes, and how many of those were made again since the start
+/// ([`make::release_idle`]).
+pub(crate) fn released_counts() -> [u64; 2] {
+    make::released_counts()
+}
+
+/// Ours (Dec 8): once a second; see [`make::release_idle`].
+pub(crate) fn release_idle() {
+    make::release_idle();
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(feature = "diagnostics")]
