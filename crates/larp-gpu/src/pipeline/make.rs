@@ -457,14 +457,31 @@ pub(crate) fn release_idle() {
                 drop(freed);
                 // A test's release on demand ([`triggered`]): every one idle
                 // that long, however many.
-                if let Some(seconds) = triggered() {
-                    let released = release_pass(now, seconds, u64::MAX);
-                    tracing::info!(idle_s = seconds, released, "pipelines: released on demand (LARP_PIPELINE_TRIGGER)");
+                // "rescue" in the file: the card memory rescue now (`crate::cardmem::rescue_now`).
+                match triggered() {
+                    Some(Trigger::Rescue) => crate::cardmem::rescue_now(),
+                    Some(Trigger::Idle(seconds)) => {
+                        let released = release_pass(now, seconds, u64::MAX);
+                        tracing::info!(idle_s = seconds, released, "pipelines: released on demand (LARP_PIPELINE_TRIGGER)");
+                    }
+                    None => {}
                 }
                 if now % 10 != 0 {
                     continue;
                 }
-                release_pass(now, idle, 300);
+                // Ours (Dec 8, run 14): near the card's budget, pipelines idle
+                // NEAR_IDLE_S go too: drawn pipelines' code on the card is not
+                // given back, but its room is used again for the next ones,
+                // so the card's no-pool memory stops growing.
+                let near = crate::cardmem::figures().is_some_and(|f| f.used + NEAR_MB * (1 << 20) >= f.budget);
+                if near && idle > NEAR_IDLE_S {
+                    let released = release_pass(now, NEAR_IDLE_S, u64::MAX);
+                    if released > 0 {
+                        tracing::info!(released, idle_s = NEAR_IDLE_S, "pipelines: released near the card's budget");
+                    }
+                } else {
+                    release_pass(now, idle, 300);
+                }
             }
         });
     });
@@ -503,7 +520,18 @@ fn release_pass(now: u32, idle: u32, cap: u64) -> u64 {
 /// Ours (Dec 8), for tests: `LARP_PIPELINE_TRIGGER` names a file; each time
 /// it is written (its modified time changes) its number, seconds (60 if
 /// none), asks for a release of every pipeline idle that long, now.
-fn triggered() -> Option<u32> {
+/// Within this many MB of the card's budget, pipelines idle [`NEAR_IDLE_S`] are released.
+const NEAR_MB: u64 = 200;
+const NEAR_IDLE_S: u32 = 90;
+
+/// What the trigger file asked for: a release of pipelines idle that many
+/// seconds, or the card memory rescue.
+enum Trigger {
+    Idle(u32),
+    Rescue,
+}
+
+fn triggered() -> Option<Trigger> {
     static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static SEEN: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
     let path = PATH.get_or_init(|| std::env::var_os("LARP_PIPELINE_TRIGGER").map(Into::into)).as_ref()?;
@@ -519,7 +547,11 @@ fn triggered() -> Option<u32> {
         return None;
     }
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    Some(text.trim().parse().unwrap_or(60))
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("rescue") {
+        return Some(Trigger::Rescue);
+    }
+    Some(Trigger::Idle(text.parse().unwrap_or(60)))
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and

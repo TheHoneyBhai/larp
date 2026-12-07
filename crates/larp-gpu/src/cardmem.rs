@@ -238,23 +238,50 @@ static GOV: Mutex<Gov> = Mutex::new(Gov { over: 0, calm: 0, since_step: u32::MAX
 /// Seconds past the budget before a level is dropped; seconds between two
 /// drops; the least and most calm before a level is given back; how long
 /// a step back must hold to count as holding.
-/// 20 s: a last resort, after the empty heaps and idle allocators went back
-/// (the use passes the budget for a few seconds at a load and falls again).
-const GOV_OVER: u32 = 20;
-const GOV_BETWEEN: u32 = 8;
-const GOV_WAIT_LEAST: u32 = 120;
+/// Ours (Dec 8, the rescue): a step needs the collapse seen on
+/// [`GOV_LINES`] frame lines in a row (5 s each); a second step 10 s later
+/// if it holds; a level back after [`GOV_WAIT_LEAST`] s calm.
+const GOV_BETWEEN: u32 = 10;
+const GOV_WAIT_LEAST: u32 = 60;
 const GOV_WAIT_MOST: u32 = 900;
 const GOV_HELD: u32 = 300;
-/// How far past the budget counts as past it; how far under it as calm.
-const GOV_PAST: u64 = 64 << 20;
-const GOV_CALM: u64 = 128 << 20;
+/// The collapse: the frame line's wait on the GPU at least [`GOV_GPU_MS`]
+/// (normal play, fights included, peaked at 19 ms in runs 12-14; the
+/// collapse of run 14 sat at 89-113 ms) with the use within [`GOV_NEAR`] of
+/// the budget. Calm: the use [`GOV_CALM`] under the budget.
+const GOV_GPU_MS: f64 = 40.0;
+const GOV_LINES: u64 = 2;
+const GOV_NEAR: u64 = 100 << 20;
+const GOV_CALM: u64 = 300 << 20;
+
+/// Frame lines in a row whose wait on the GPU was at least [`GOV_GPU_MS`]
+/// (`crate::host`'s frame line, [`note_gpu_wait`]).
+static SLOW_LINES: AtomicU64 = AtomicU64::new(0);
+/// The trigger file asked for a rescue step now ([`rescue_now`]).
+static RESCUE_ASKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The frame line's wait on the GPU, in ms a frame (every 5 s).
+pub(crate) fn note_gpu_wait(ms: f64) {
+    if ms >= GOV_GPU_MS {
+        SLOW_LINES.fetch_add(1, Relaxed);
+    } else {
+        SLOW_LINES.store(0, Relaxed);
+    }
+}
+
+/// A rescue step at the next second, collapse or not (a test: the
+/// `LARP_PIPELINE_TRIGGER` file holding "rescue").
+pub(crate) fn rescue_now() {
+    RESCUE_ASKED.store(true, Relaxed);
+    tracing::info!("card memory rescue: asked for by the trigger file");
+}
 
 /// The memory supervisor, once a second (`crate::hostmem` `second`); ours,
 /// Dec 7. The title sizes nothing by the host's card, and when its demand
 /// passes the card's budget the system moves resources to the PC's memory
 /// and does not move them back while the use stays past it: a run of
 /// Dec 6 sat at 7.1-7.4 GB of a 6.77 GB budget after a menu visit, at
-/// 8-10 fps for good. So: past the budget for [`GOV_OVER`] seconds, the
+/// 8-10 fps for good. So: at the collapse (below: the rescue), the
 /// streamed textures are asked one level coarser (as the player's texture
 /// detail, at most [`MOST_TEXTURE_DROP`]); the title sheds the levels by
 /// its own jobs, the use falls under the budget and the system brings the
@@ -264,42 +291,58 @@ const GOV_CALM: u64 = 128 << 20;
 /// textures it shed, 1.5 -> 0.5 GB, became free space of part-used heaps,
 /// 0.6 -> 1.3 GB, and the use fell by 0.5 GB only: the heaps must give
 /// their space back first, `crate::texheap`).
+/// Ours (Dec 8, the RESCUE): on by default (`LARP_MEM_GOVERNOR=0` off), and
+/// it acts on the collapse itself, not on the use past the budget: run 13
+/// sat 40-320 MB past it for a minute at 22-29 fps, run 14 fell to 7-8 fps
+/// (GPU wait 90-113 ms a frame) 10 MB past it. A test outside the title
+/// (scratchpad churn.exe mode 6): past the budget frames took 2-3x as long,
+/// and back under it they were as fast at once, with no reload asked for;
+/// so what ends the collapse is room, and the textures are where it comes
+/// from fast (the packer gives the heaps' freed space back).
 pub(crate) fn govern(shared_used: u64) {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_MEM_GOVERNOR").as_deref() == Ok("1"));
-    if !*ON {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let on = std::env::var("LARP_MEM_GOVERNOR").as_deref() != Ok("0");
+        tracing::info!(on, "card memory rescue (LARP_MEM_GOVERNOR=0 turns it off)");
+        on
+    });
+    let asked = RESCUE_ASKED.swap(false, Relaxed);
+    if !*ON && !asked {
         return;
     }
     let Some(f) = figures() else { return };
     let mut g = GOV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     g.since_step = g.since_step.saturating_add(1);
-    let past = f.used > f.budget + GOV_PAST;
+    let slow = SLOW_LINES.load(Relaxed);
+    let collapsed = slow >= GOV_LINES && f.used + GOV_NEAR >= f.budget;
     let calm = f.used + GOV_CALM <= f.budget;
-    g.over = if past { g.over + 1 } else { 0 };
+    g.over = if collapsed { g.over + 1 } else { 0 };
     g.calm = if calm { g.calm + 1 } else { 0 };
     let level = AUTO_DROP.load(Relaxed) as u32;
     let mb = |b: u64| b >> 20;
-    if g.over >= GOV_OVER && g.since_step >= GOV_BETWEEN && level < MOST_TEXTURE_DROP {
+    if (asked || (collapsed && g.since_step >= GOV_BETWEEN)) && level < MOST_TEXTURE_DROP {
         if g.last_back && g.since_step < GOV_HELD {
             g.wait = (g.wait * 2).min(GOV_WAIT_MOST);
         }
         AUTO_DROP.store(u64::from(level + 1), Relaxed);
         (g.since_step, g.last_back, g.calm) = (0, false, 0);
+        // A next step needs the collapse seen on fresh lines.
+        SLOW_LINES.store(0, Relaxed);
         tracing::info!(
-            "card memory supervisor: the use {} MB is past the budget {} MB for {} s ({} MB of the PC's shared memory in \
-             use): streamed textures {} levels below the title's choice; a level back after {} s under the budget",
+            "card memory rescue: {} (the use {} MB of a budget of {} MB, {} MB of the PC's shared memory in use): \
+             streamed textures {} levels below the title's choice; a level back after {} s at {} MB under the budget",
+            if asked { "asked for by the trigger file" } else { "frames collapsed (the GPU wait past 40 ms a frame)" },
             mb(f.used),
             mb(f.budget),
-            g.over,
             mb(shared_used),
             level + 1,
-            g.wait
+            g.wait,
+            mb(GOV_CALM)
         );
     } else if level > 0 && g.calm >= g.wait && g.since_step >= g.wait {
         AUTO_DROP.store(u64::from(level - 1), Relaxed);
         (g.since_step, g.last_back, g.calm) = (0, true, 0);
         tracing::info!(
-            "card memory supervisor: the use {} MB under the budget {} MB for {} s: streamed textures {} levels below \
+            "card memory rescue: the use {} MB well under the budget {} MB for {} s: streamed textures {} levels below \
              the title's choice",
             mb(f.used),
             mb(f.budget),
