@@ -211,9 +211,99 @@ pub fn ask_texture_drop(levels: u32) {
 const MOST_TEXTURE_DROP: u32 = 2;
 
 /// The levels below the title's choice; read at every band the title
-/// chooses.
+/// chooses. The player's choice or the supervisor's ([`govern`]),
+/// whichever drops more.
 pub fn texture_drop() -> u32 {
-    TEXTURE_DROP.load(Relaxed) as u32
+    (TEXTURE_DROP.load(Relaxed) as u32).max(AUTO_DROP.load(Relaxed) as u32)
+}
+
+/// The levels the memory supervisor drops on its own ([`govern`]).
+static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
+
+/// The memory supervisor's state ([`govern`]).
+struct Gov {
+    /// Seconds in a row the use was past the budget, and under it.
+    over: u32,
+    calm: u32,
+    /// Seconds since the last step, and the calm seconds a step back up
+    /// waits for (doubled when a step back had to be taken again).
+    since_step: u32,
+    wait: u32,
+    /// The last step was one back (toward full detail).
+    last_back: bool,
+}
+
+static GOV: Mutex<Gov> = Mutex::new(Gov { over: 0, calm: 0, since_step: u32::MAX / 2, wait: GOV_WAIT_LEAST, last_back: false });
+
+/// Seconds past the budget before a level is dropped; seconds between two
+/// drops; the least and most calm before a level is given back; how long
+/// a step back must hold to count as holding.
+const GOV_OVER: u32 = 3;
+const GOV_BETWEEN: u32 = 8;
+const GOV_WAIT_LEAST: u32 = 120;
+const GOV_WAIT_MOST: u32 = 900;
+const GOV_HELD: u32 = 300;
+/// How far past the budget counts as past it; how far under it as calm.
+const GOV_PAST: u64 = 64 << 20;
+const GOV_CALM: u64 = 128 << 20;
+
+/// The memory supervisor, once a second (`crate::hostmem` `second`); ours,
+/// Dec 7. The title sizes nothing by the host's card, and when its demand
+/// passes the card's budget the system moves resources to the PC's memory
+/// and does not move them back while the use stays past it: a run of
+/// Dec 6 sat at 7.1-7.4 GB of a 6.77 GB budget after a menu visit, at
+/// 8-10 fps for good. So: past the budget for [`GOV_OVER`] seconds, the
+/// streamed textures are asked one level coarser (as the player's texture
+/// detail, at most [`MOST_TEXTURE_DROP`]); the title sheds the levels by
+/// its own jobs, the use falls under the budget and the system brings the
+/// rest back. Calm (under the budget) for the wait, a level is given back;
+/// past it again within [`GOV_HELD`] of that, the level is taken again and
+/// the wait doubles. `LARP_MEM_GOVERNOR=0` turns it off.
+pub(crate) fn govern(shared_used: u64) {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_MEM_GOVERNOR").as_deref() != Ok("0"));
+    if !*ON {
+        return;
+    }
+    let Some(f) = figures() else { return };
+    let mut g = GOV.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.since_step = g.since_step.saturating_add(1);
+    let past = f.used > f.budget + GOV_PAST;
+    let calm = f.used + GOV_CALM <= f.budget;
+    g.over = if past { g.over + 1 } else { 0 };
+    g.calm = if calm { g.calm + 1 } else { 0 };
+    let level = AUTO_DROP.load(Relaxed) as u32;
+    let mb = |b: u64| b >> 20;
+    if g.over >= GOV_OVER && g.since_step >= GOV_BETWEEN && level < MOST_TEXTURE_DROP {
+        if g.last_back && g.since_step < GOV_HELD {
+            g.wait = (g.wait * 2).min(GOV_WAIT_MOST);
+        }
+        AUTO_DROP.store(u64::from(level + 1), Relaxed);
+        (g.since_step, g.last_back, g.calm) = (0, false, 0);
+        tracing::info!(
+            "card memory supervisor: the use {} MB is past the budget {} MB for {} s ({} MB of the PC's shared memory in \
+             use): streamed textures {} levels below the title's choice; a level back after {} s under the budget",
+            mb(f.used),
+            mb(f.budget),
+            g.over,
+            mb(shared_used),
+            level + 1,
+            g.wait
+        );
+    } else if level > 0 && g.calm >= g.wait && g.since_step >= g.wait {
+        AUTO_DROP.store(u64::from(level - 1), Relaxed);
+        (g.since_step, g.last_back, g.calm) = (0, true, 0);
+        tracing::info!(
+            "card memory supervisor: the use {} MB under the budget {} MB for {} s: streamed textures {} levels below \
+             the title's choice",
+            mb(f.used),
+            mb(f.budget),
+            g.wait,
+            level - 1
+        );
+    } else if g.last_back && g.since_step == GOV_HELD {
+        g.wait = GOV_WAIT_LEAST;
+    }
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.

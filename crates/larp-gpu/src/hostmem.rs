@@ -456,6 +456,8 @@ pub(crate) fn second() {
     let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
+    // Ours: the card memory supervisor (needs this line's DEBUG level).
+    crate::cardmem::govern(groups.map_or(0, |[_, shared]| shared[1]));
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
     if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
