@@ -453,6 +453,9 @@ static OVER: AtomicBool = AtomicBool::new(false);
 pub(crate) fn second() {
     // Ours: idle command allocators released whatever the log level.
     crate::allocators::trim();
+    // Ours (Dec 7): streamed textures moved out of nearly empty heaps on a
+    // thread of their own (`crate::mips::packer`), whatever the log level.
+    crate::mips::packer();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
@@ -492,6 +495,11 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     let card = a.total(Place::Card);
     kinds_line();
     let alloc = crate::allocators::counts();
+    let moves = crate::mips::moves();
+    // Ours (Dec 8): the card's memory in no pool steps up 15-30 MB at a time
+    // through play; host pipelines (their shader code on the card) are one
+    // suspect, never released.
+    let pipes = crate::pipeline::host_counts();
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
@@ -499,7 +507,9 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
                  use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
                  pipelines, descriptor heaps, command allocators): {}; command allocators {} alive, {} of them free, \
-                 {} released idle since the start",
+                 {} released idle since the start; streamed textures moved into fuller heaps since the start {} ({} \
+                 MB), moves stopped for no room {}, given up as no fuller {}, made and thrown away {}; host pipelines \
+                 since the start: {} made, {} loaded",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
@@ -507,7 +517,14 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 (own[1] as i64 - card as i64) / (1 << 20),
                 alloc[0],
                 alloc[1],
-                alloc[2]
+                alloc[2],
+                moves[0],
+                mb(moves[1]),
+                moves[2],
+                moves[3],
+                moves[4],
+                pipes[0],
+                pipes[1]
             )
         },
     );

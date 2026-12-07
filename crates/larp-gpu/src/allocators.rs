@@ -46,6 +46,9 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     state: Mutex<State>,
+    /// When it was made: one older than [`RETIRE`] is released when it is
+    /// next free, its peak with it.
+    born: Instant,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
@@ -122,6 +125,11 @@ const KEEP: usize = 8;
 /// Allocators released by [`trim`] since the start.
 static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
+/// The age past which an allocator is released when next free ([`free`]),
+/// and those released so since the start.
+const RETIRE: Duration = Duration::from_secs(60);
+static RETIRED: AtomicU64 = AtomicU64::new(0);
+
 /// Releases the free allocators unused for longer than [`IDLE`], oldest
 /// first, but for [`KEEP`] of each kind (module comment). Safe: a free one
 /// was reset once no list the card may run was recorded from it, and no
@@ -145,7 +153,7 @@ pub(crate) fn trim() {
 /// [`trim`] since the start.
 pub(crate) fn counts() -> [u64; 3] {
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
-    [COUNTS[ALIVE].load(Relaxed), free as u64, TRIMMED.load(Relaxed)]
+    [COUNTS[ALIVE].load(Relaxed), free as u64, TRIMMED.load(Relaxed) + RETIRED.load(Relaxed)]
 }
 
 /// Resets an allocator no lease and no thread holds and keeps it for reuse.
@@ -157,6 +165,16 @@ fn free(pooled: Arc<Pooled>) {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
+    // Old ones go (Dec 8): a busy allocator is never idle, so [`trim`] never
+    // takes it, and it keeps the largest recording it ever took (a test:
+    // 96 allocators reused round-robin grew the PC memory shared with the
+    // card by 440 MB in 40 s as lists grew). Released here, made anew when
+    // needed: a few a second at most.
+    if pooled.born.elapsed() > RETIRE {
+        RETIRED.fetch_add(1, Relaxed);
+        drop(pooled);
+        return;
+    }
     let kind = pooled.kind;
     FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push((pooled, Instant::now()));
 }
@@ -288,7 +306,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, state: Mutex::default(), born: Instant::now() })
         }
     };
     lock(&pooled).taken = taken;

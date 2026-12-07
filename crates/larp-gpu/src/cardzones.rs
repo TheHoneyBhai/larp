@@ -817,6 +817,14 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        // Ours (Dec 6): also by the title's render phase, to see which phase is heavy.
+        if let Some(scope) = mark.scope {
+            let key = format!("PHASE {scope}");
+            let s = sums.entry(key).or_default();
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+        }
     }
 }
 
@@ -973,7 +981,18 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
-        queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        let (phase_sums, sums): (Vec<(String, Sum)>, Vec<(String, Sum)>) =
+            sums.into_iter().partition(|(name, _)| name.starts_with("PHASE "));
+        queues[queue] = (sums.iter().map(|(_, s)| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        let mut phase_list: Vec<(f64, String)> =
+            phase_sums.iter().map(|(name, s)| (ms(s.ticks) / frames, format!("{} {:.2}", &name[6..], ms(s.ticks) / frames))).collect();
+        phase_list.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !phase_list.is_empty() {
+            tracing::info!(
+                "the card's time by the title's render phase (LARP_CARD_TIMES), ms a frame, queue {queue}: {}",
+                phase_list.iter().take(40).map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("; ")
+            );
+        }
         let tag = ["", " (compute queue)"][queue];
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
@@ -1027,11 +1046,15 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    // Ours (Dec 8): `LARP_CARD_TIMES_TOP=n` lists n (default 40), to sum a
+    // heavy scene's growth over the many light kinds.
+    static TOP: std::sync::LazyLock<usize> =
+        std::sync::LazyLock::new(|| std::env::var("LARP_CARD_TIMES_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(40));
     let heaviest: Vec<String> =
-        all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+        all.iter().take(*TOP).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
+    let draws: Vec<String> = last_stage.iter().take(if *TOP > 40 { *TOP } else { 30 }).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
     tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \

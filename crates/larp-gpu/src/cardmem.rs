@@ -260,10 +260,13 @@ const GOV_CALM: u64 = 128 << 20;
 /// its own jobs, the use falls under the budget and the system brings the
 /// rest back. Calm (under the budget) for the wait, a level is given back;
 /// past it again within [`GOV_HELD`] of that, the level is taken again and
-/// the wait doubles. `LARP_MEM_GOVERNOR=0` turns it off.
+/// the wait doubles. Off unless `LARP_MEM_GOVERNOR=1` (Dec 7 run: the
+/// textures it shed, 1.5 -> 0.5 GB, became free space of part-used heaps,
+/// 0.6 -> 1.3 GB, and the use fell by 0.5 GB only: the heaps must give
+/// their space back first, `crate::texheap`).
 pub(crate) fn govern(shared_used: u64) {
     static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LARP_MEM_GOVERNOR").as_deref() != Ok("0"));
+        std::sync::LazyLock::new(|| std::env::var("LARP_MEM_GOVERNOR").as_deref() == Ok("1"));
     if !*ON {
         return;
     }

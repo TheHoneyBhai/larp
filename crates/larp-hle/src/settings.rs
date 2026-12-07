@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod probe;
 mod share;
 
 use std::path::{Path, PathBuf};
@@ -750,6 +751,9 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
     }
+    if live {
+        probe::start();
+    }
 }
 
 /// Diagnostics: what the hooks of the manager's update and of its condition
@@ -1078,6 +1082,10 @@ pub unsafe fn asking(manager: usize) {
     if given.is_empty() {
         return;
     }
+    // Ours (Dec 8): what the switch rebuilds makes and frees memory for a
+    // few seconds (his run 9: hitches up to 1.6 s on a first switch); the
+    // texture packer stays out of it.
+    larp_gpu::mips::hold_moves(std::time::Duration::from_secs(4));
     // SAFETY: the manager's vtable and its set slot (the table); the set
     // reads the copy (frame_settings_copy into its pending block) and does
     // not keep it.

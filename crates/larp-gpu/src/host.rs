@@ -11426,6 +11426,14 @@ impl Host {
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
         let mut text = String::new();
+        // Ours (Dec 7): the device's own reason (hung 0x887A0006, reset
+        // 0x887A0007, driver error 0x887A0020, removed 0x887A0005), which
+        // the lines did not say: a crash with no page fault and no breadcrumbs
+        // was left unexplained.
+        // SAFETY: a plain query.
+        if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+            text.push_str(&format!("; the device's reason {:#x} ({})", e.code().0, e.message()));
+        }
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
