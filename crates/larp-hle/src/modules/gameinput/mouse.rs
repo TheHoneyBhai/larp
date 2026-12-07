@@ -2538,7 +2538,15 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
-    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+    message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16 && !show_pad_cursor()
+}
+
+/// Ours (Dec 8): `LARP_SHOW_CURSOR=1` keeps the mouse pointer visible over the
+/// window in pad mode (Husnain moves it to his other screen while he plays).
+#[cfg(windows)]
+fn show_pad_cursor() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHOW_CURSOR").as_deref() == Ok("1"))
 }
 
 #[cfg(windows)]
