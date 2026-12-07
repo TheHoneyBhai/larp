@@ -22,6 +22,7 @@ mod extra;
 mod file;
 mod look;
 mod menu;
+mod heavy;
 mod probe;
 mod share;
 
@@ -753,6 +754,7 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
     }
     if live {
         probe::start();
+        heavy::start();
     }
 }
 
