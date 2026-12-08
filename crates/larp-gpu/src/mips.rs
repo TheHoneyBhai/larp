@@ -2152,6 +2152,14 @@ mod packer_tests {
     }
 }
 
+/// `LARP_TEX_COMPACT=1`: the packer ([`packer`]) runs, and the allocator
+/// places pooled textures best fit (`texheap`). Unset, neither changes
+/// anything.
+pub(crate) fn packer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TEX_COMPACT").as_deref() == Ok("1"))
+}
+
 /// Starts the thread that packs the streamed textures' heaps ([`compact`])
 /// once a second while those heaps hold more than 192 MB free, 64 MB a
 /// second at most; once a run. Opt-in until measured on more cards:
@@ -2159,10 +2167,10 @@ mod packer_tests {
 pub(crate) fn packer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if std::env::var("LARP_TEX_COMPACT").as_deref() != Ok("1") {
+        if !packer_on() {
             return;
         }
-        tracing::info!("texture packer: on (LARP_TEX_COMPACT=1)");
+        tracing::info!("texture packer: on, pooled textures placed best fit (LARP_TEX_COMPACT=1)");
         let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
             let mut said = [0u64; 5];
             for second in 1u64.. {

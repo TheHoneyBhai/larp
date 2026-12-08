@@ -118,14 +118,18 @@ struct Heaps {
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
     UINT64 block;
+    // Pooled pieces placed best fit (`ALLOCATION_FLAG_STRATEGY_MIN_MEMORY`); only with the packer
+    // (`LARP_TEX_COMPACT=1`), otherwise D3D12MA's default strategy as before.
+    bool best_fit;
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
-// The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) noexcept {
+// The allocator and its pools of heaps of `block` bytes; pieces placed best fit with `best_fit`.
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, int best_fit,
+                                          Heaps** heaps) noexcept {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -134,6 +138,7 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
     Heaps made = {};
     made.block = block;
+    made.best_fit = best_fit != 0;
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
@@ -222,9 +227,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     } else {
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[on_small ? 2 : target];
-        // Best fit, so pieces pack into the fullest heaps and the others empty and go
-        // back (a heap is freed only empty; 0.5-0.8 GB sat free in part-used heaps on long drives).
-        const auto fit = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        // With the packer: best fit, so pieces pack into the fullest heaps and the others empty
+        // and go back (a heap is freed only empty; 0.5-0.8 GB sat free in part-used heaps on long
+        // drives). Without it, the flags are as they were.
+        const auto fit = heaps->best_fit ? D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY : D3D12MA::ALLOCATION_FLAG_NONE;
         in.Flags = (D3D12MA::ALLOCATION_FLAGS)(fit | (grow == 1 ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE));
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         // `grow` 2: in the heaps there are or not at all (a move, `larp_d3d12ma_where`).
