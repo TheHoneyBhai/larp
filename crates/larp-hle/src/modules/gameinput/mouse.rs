@@ -2542,7 +2542,7 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 }
 
 /// Ours (Dec 8): `LARP_SHOW_CURSOR=1` keeps the mouse pointer visible over the
-/// window in pad mode (Husnain moves it to his other screen while he plays).
+/// window in pad mode (I move it to my other screen while I play).
 #[cfg(windows)]
 fn show_pad_cursor() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

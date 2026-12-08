@@ -190,7 +190,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// Ours (Dec 8): `LARP_STREAM_AUTO=0` turns the automatic third off (the
 /// title's own pool stands). On the 5060 it lowers the title's pool 6236 ->
 /// 2375 MB: 17 million refusals a minute, characters and props sometimes at
-/// their coarse LOD for seconds, but play felt smoother to Husnain, so it
+/// their coarse LOD for seconds, but play felt smoother to me, so it
 /// stays on; a middle size is tried with options.ini `stream_budget`.
 fn auto_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

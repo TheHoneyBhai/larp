@@ -2,7 +2,7 @@
 //! [`ENTER_FPS`] (a fight, a busy street), a bundle of the title's settings
 //! that take effect at once with no rebuild of its renderer's resources is
 //! lowered together; when the scene is light again (the lowered frame rate
-//! at [`EXIT_FPS`] for [`EXIT_HOLD`]) they go back. Husnain, Dec 8: 30+ fps
+//! at [`EXIT_FPS`] for [`EXIT_HOLD`]) they go back. Me, Dec 8: 30+ fps
 //! first, lower quality in heavy scenes is fine, but no "2D mush"; so only
 //! settings that switch with no renderer rebuild (a hitch each time), and
 //! none to its lowest where that would show the most.
