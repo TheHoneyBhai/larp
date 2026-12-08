@@ -1808,6 +1808,218 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+// ---------------------------------------------------------------------------
+// Moves: packing the streamed textures' heaps.
+
+/// Since the start: handles' textures moved into fuller heaps and their
+/// bytes; moves stopped as no heap there had room; moves given up as the
+/// heap found was no fuller: skipped before making (3) and made, then
+/// thrown away (4).
+static MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`MOVES`], for the packer's line.
+pub(crate) fn moves() -> [u64; 5] {
+    std::array::from_fn(|i| MOVES[i].load(Relaxed))
+}
+
+/// Moves the textures of handles that lie in heaps of the streamed
+/// textures under half full into fuller heaps, the emptiest heaps first,
+/// up to `most` bytes: a heap goes back only once empty, and on long drives
+/// 0.5-0.8 GB sat free in part-used heaps, which put the card past its
+/// budget for good. A move is a change of the handle with no new
+/// level ([`complete`]'s path): a texture of the same shape, placed only
+/// in a heap there is ([`crate::texheap::strict`]), all of its levels
+/// copied on the card from the one shown, then shown in its place
+/// ([`exchange`]); the one shown before goes once no list, slot or copy
+/// holds it, and with it, at last, its heap. Only a handle with no change
+/// open, whose texture has had a drain and is no other handle's too.
+///
+/// On its own thread ([`packer`]), in three steps, so that the handles'
+/// lock, which the title's stream tick waits for, is held only for plain
+/// scans and the exchanges (with the textures made under it, a test run had
+/// micro stutters as a scene with new textures came in): the candidates
+/// under the lock; where they lie, and the new textures, without it; the
+/// exchanges under it, each only if the handle still shows the texture
+/// picked and has no change open. No move while the title streams: more
+/// than `BUSY_CHANGES` changes open, and for `QUIET` after.
+pub(crate) fn compact(most: u64) {
+    use crate::texheap::{strict, where_is};
+    /// The most moves a call makes.
+    const MOVES_MOST: usize = 32;
+    /// Changes open at once that mean the title is streaming.
+    const BUSY_CHANGES: usize = 4;
+    const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+    static BUSY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let sparse = |w: &crate::texheap::Where| w.size > 0 && w.used * 2 <= w.size;
+    // 1. Under the lock: kept textures, and the handles that may move.
+    let (kept, candidates, busy) = with_mips(|m| {
+        let kept: Vec<(u64, Name, Arc<Hosted>)> =
+            m.store.kept.iter().filter_map(|(&since, &name)| Some((since, name, m.store.by_name.get(&name)?.hosted.clone()))).collect();
+        let mut open = 0;
+        let mut candidates: Vec<(u64, Arc<Hosted>)> = Vec::new();
+        for (index, slot) in m.slots.iter().enumerate() {
+            let Some(r) = &slot.record else { continue };
+            if !r.changes.is_empty() {
+                open += 1;
+                continue;
+            }
+            if r.loaded.is_some() {
+                continue;
+            }
+            let Some((_, _, old)) = &r.shown else { continue };
+            if !old.ready() {
+                continue;
+            }
+            if let Some(name) = r.shown_name
+                && m.store.by_name.get(&name).is_some_and(|s| s.users != 1 || !Arc::ptr_eq(&s.hosted, old))
+            {
+                continue;
+            }
+            candidates.push((handle_of(index as u32, slot.generation), old.clone()));
+        }
+        (kept, candidates, open > BUSY_CHANGES)
+    });
+    // 2. Without it: where they lie; the new textures.
+    let sparse_kept: Vec<(u64, Name, Arc<Hosted>)> =
+        kept.into_iter().filter(|(_, _, h)| h.made().and_then(|t| where_is(t, false)).is_some_and(|w| sparse(&w))).collect();
+    let mut made: Vec<(u64, Arc<Hosted>, Arc<Hosted>, u64)> = Vec::new();
+    let quiet = {
+        let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if busy {
+            *at = Some(std::time::Instant::now());
+        }
+        at.is_none_or(|t| t.elapsed() >= QUIET)
+    };
+    if quiet {
+        let mut picks: Vec<(u64, u64, Arc<Hosted>)> = candidates
+            .into_iter()
+            .filter_map(|(handle, old)| {
+                let w = old.made().and_then(|t| where_is(t, false))?;
+                sparse(&w).then(|| (w.used * 1000 / w.size, handle, old))
+            })
+            .collect();
+        picks.sort_unstable_by_key(|p| (p.0, p.1));
+        let mut moved = 0u64;
+        for (_, handle, old) in picks.into_iter().take(MOVES_MOST) {
+            if moved >= most {
+                break;
+            }
+            let Some(from) = old.made().and_then(|t| where_is(t, true)) else { continue };
+            // No heap of its pool fuller with its room: none to make.
+            if !from.fuller {
+                MOVES[3].fetch_add(1, Relaxed);
+                continue;
+            }
+            let Some(shape) = with_mips(|m| {
+                let r = record_in(&mut m.slots, handle).ok()?;
+                r.shown.as_ref().filter(|(_, _, h)| Arc::ptr_eq(h, &old)).map(|(_, s, _)| s.clone())
+            }) else {
+                continue;
+            };
+            let Some(new) = Hosted::for_handle(&shape) else { continue };
+            let Some(texture) = strict(|| new.texture(crate::texevents::Maker::Drain).cloned()) else {
+                MOVES[2].fetch_add(1, Relaxed);
+                break;
+            };
+            let Some(to) = where_is(&texture, false) else { continue };
+            // The heap it went to held more than the one it leaves (before it).
+            if to.heap == from.heap || to.used.saturating_sub(to.len) <= from.used {
+                MOVES[4].fetch_add(1, Relaxed);
+                continue;
+            }
+            moved += from.len;
+            made.push((handle, old, new, from.len));
+        }
+    }
+    if sparse_kept.is_empty() && made.is_empty() {
+        return;
+    }
+    // 3. Under the lock: the kept ones dropped, the exchanges.
+    with_mips(|m| {
+        let frame = crate::frame::current();
+        let store = &mut m.store;
+        for (since, name, hosted) in sparse_kept {
+            if store.kept.get(&since) != Some(&name) || !store.by_name.get(&name).is_some_and(|s| Arc::ptr_eq(&s.hosted, &hosted)) {
+                continue;
+            }
+            store.kept.remove(&since);
+            let Some(s) = store.by_name.remove(&name) else { continue };
+            store.kept_bytes = store.kept_bytes.saturating_sub(s.bytes);
+            store.going.push_back((crate::host::started(), frame, s.bytes));
+            add(DROPPED, 1);
+            add(DROPPED_BYTES, s.bytes);
+        }
+        for (handle, old, new, bytes) in made {
+            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+            if !r.changes.is_empty() {
+                continue;
+            }
+            let Some((first, shape, shown)) = r.shown.clone() else { continue };
+            if !Arc::ptr_eq(&shown, &old) {
+                continue;
+            }
+            if let Some(name) = r.shown_name
+                && m.store.by_name.get(&name).is_some_and(|s| s.users != 1 || !Arc::ptr_eq(&s.hosted, &old))
+            {
+                continue;
+            }
+            let Some(texture) = new.made() else { continue };
+            // SAFETY: a plain query of a live texture.
+            let d = unsafe { texture.GetDesc() };
+            let slices = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
+            let subresources: Vec<(u32, u32)> = (0..u32::from(d.MipLevels) * slices).map(|s| (s, s)).collect();
+            exchange(handle, r, first, shape.clone(), new.clone(), vec![Op::Copy { from: old.clone(), into: new.clone(), subresources }]);
+            if let Some(name) = r.shown_name
+                && let Some(s) = m.store.by_name.get_mut(&name)
+                && Arc::ptr_eq(&s.hosted, &old)
+            {
+                s.hosted = new.clone();
+            }
+            r.shown = Some((first, shape, new));
+            MOVES[0].fetch_add(1, Relaxed);
+            MOVES[1].fetch_add(bytes, Relaxed);
+        }
+    });
+}
+
+/// Starts the thread that packs the streamed textures' heaps ([`compact`])
+/// once a second while those heaps hold more than 192 MB free, 64 MB a
+/// second at most; once a run. `LARP_TEX_COMPACT=0`: none.
+pub(crate) fn packer() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        if std::env::var("LARP_TEX_COMPACT").as_deref() == Ok("0") {
+            return;
+        }
+        let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
+            let mut said = [0u64; 5];
+            for second in 1u64.. {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if crate::texheap::bytes().is_some_and(|[heaps, taken]| heaps.saturating_sub(taken) > 192 << 20) {
+                    compact(64 << 20);
+                }
+                // A line a minute while it moves.
+                let now = moves();
+                if second % 60 == 0 && now != said {
+                    said = now;
+                    tracing::info!(
+                        moved = now[0],
+                        moved_mb = now[1] >> 20,
+                        stopped_no_room = now[2],
+                        skipped_no_fuller = now[3],
+                        thrown_away = now[4],
+                        "texture packer: streamed textures moved out of under-half-full heaps since the start \
+                         (LARP_TEX_COMPACT=0: off)"
+                    );
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "texture packer: no thread: the streamed textures' heaps are not packed");
+        }
+    });
+}
+
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {

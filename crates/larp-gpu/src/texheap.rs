@@ -59,6 +59,62 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_where(
+        heaps: *mut c_void,
+        texture: *mut c_void,
+        heap: *mut u64,
+        used: *mut u64,
+        size: *mut u64,
+        len: *mut u64,
+        fuller: *mut i32,
+    ) -> i32;
+}
+
+/// Where a texture placed here lies (`d3d12ma/shim.cpp` `larp_d3d12ma_where`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Where {
+    /// Its heap, as a number.
+    pub(crate) heap: u64,
+    /// The bytes taken in that heap, the heap's size, and its own piece's.
+    pub(crate) used: u64,
+    pub(crate) size: u64,
+    pub(crate) len: u64,
+    /// Another heap of its pool holds more and has its piece's room left
+    /// (perhaps in pieces).
+    pub(crate) fuller: bool,
+}
+
+/// Where `texture` lies, if in a heap of the pools (not one of its own, nor
+/// a texture not placed here); with `fuller`, whether a fuller heap has its
+/// room (a pass over the heaps), else that is false.
+pub(crate) fn where_is(texture: &ID3D12Resource, fuller: bool) -> Option<Where> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut w = Where { heap: 0, used: 0, size: 0, len: 0, fuller: false };
+    let mut found = 0;
+    let asked: *mut i32 = if fuller { &mut found } else { std::ptr::null_mut() };
+    // SAFETY: the allocator is live for the run; a live texture; the out
+    // pointers are ours (`asked` null: no pass).
+    let pooled = unsafe {
+        larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut w.heap, &mut w.used, &mut w.size, &mut w.len, asked)
+    };
+    w.fuller = found != 0;
+    (pooled != 0).then_some(w)
+}
+
+thread_local! {
+    /// Textures made on this thread now are placed in the heaps there are
+    /// or not at all ([`strict`]).
+    static STRICT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the textures it makes placed in the heaps there are or not
+/// at all: a move of a texture into a fuller heap (`crate::mips` `compact`)
+/// must never make a heap.
+pub(crate) fn strict<R>(f: impl FnOnce() -> R) -> R {
+    STRICT.with(|s| s.set(true));
+    let r = f();
+    STRICT.with(|s| s.set(false));
+    r
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -120,7 +176,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow: i32 = if STRICT.with(std::cell::Cell::get) { 2 } else { crate::cardmem::may_grow(BLOCK).into() };
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -129,7 +185,7 @@ pub(crate) fn texture(
             host.device.as_raw(),
             desc,
             state.0,
-            grow.into(),
+            grow,
             &mut texture,
             &mut bytes,
             &mut how,
@@ -137,6 +193,10 @@ pub(crate) fn texture(
         )
     };
     if made.is_err() || texture.is_null() {
+        // A move finding no room is no error ([`strict`]).
+        if grow == 2 {
+            return None;
+        }
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
@@ -188,4 +248,21 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
     Some([count, pooled, all])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STRICT, strict};
+
+    #[test]
+    fn strict_placement_holds_only_inside_and_only_on_its_thread() {
+        assert!(!STRICT.with(std::cell::Cell::get));
+        let inside = strict(|| {
+            // Another thread making textures now may still make a heap.
+            let other = std::thread::spawn(|| STRICT.with(std::cell::Cell::get)).join().unwrap();
+            (STRICT.with(std::cell::Cell::get), other)
+        });
+        assert_eq!(inside, (true, false));
+        assert!(!STRICT.with(std::cell::Cell::get), "back to normal placement after");
+    }
 }
