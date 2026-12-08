@@ -373,27 +373,63 @@ impl Drop for InMake<'_> {
 /// What [`Made::get`] lends is an `Arc`: a released pipeline is freed when
 /// the last draw holding it lets it go, and a command list keeps the D3D12
 /// objects themselves until the card has run it (`HostList::keep`).
-pub(crate) struct Made(std::sync::RwLock<Slot>);
+/// (Generic only so the tests can hold a plain value.)
+pub(crate) struct Made<T = HostPipeline>(std::sync::RwLock<Slot<T>>);
 
-enum Slot {
+enum Slot<T> {
     /// Not made (yet, or again after a release).
     Empty,
     /// Could not be made: kept as the answer, never released.
     Failed,
-    Made(Arc<HostPipeline>),
+    Made(Arc<T>),
 }
 
-impl Made {
+impl<T> Made<T> {
     const fn new() -> Self {
         Made(std::sync::RwLock::new(Slot::Empty))
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, Slot> {
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Slot<T>> {
         self.0.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Slot> {
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, Slot<T>> {
         self.0.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A draw's look, as [`Made::get`], with the draw's second written to
+    /// `used` under the same read lock. [`Made::take_idle`] reads `used`
+    /// under the write lock, so a release either sees this second and keeps
+    /// the pipeline, or empties the slot before this look (which then finds
+    /// it empty and has it made again): never between the mark and the look.
+    pub(crate) fn get_marking(&self, used: &AtomicU32, tick: u32) -> Option<Option<Arc<T>>> {
+        let slot = self.read();
+        // Written only when it changes, so the draws of one second share the
+        // cache line.
+        if used.load(Ordering::Relaxed) != tick {
+            used.store(tick, Ordering::Relaxed);
+        }
+        match &*slot {
+            Slot::Empty => None,
+            Slot::Failed => Some(None),
+            Slot::Made(p) => Some(Some(p.clone())),
+        }
+    }
+
+    /// Empties it if it holds a made pipeline whose last draw (`used`, read
+    /// under the write lock) is `idle` seconds or more before `now`.
+    fn take_idle(&self, used: &AtomicU32, now: u32, idle: u32) -> Option<Arc<T>> {
+        let mut slot = self.write();
+        if now.saturating_sub(used.load(Ordering::Relaxed)) < idle {
+            return None;
+        }
+        if !matches!(*slot, Slot::Made(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut *slot, Slot::Empty) {
+            Slot::Made(p) => Some(p),
+            _ => None,
+        }
     }
 
     /// Whether it holds an answer, made or failed (`OnceLock::get().is_some()`).
@@ -403,7 +439,7 @@ impl Made {
 
     /// As `OnceLock::get`: `None` while not made, `Some(None)` if it could
     /// not be made.
-    pub(crate) fn get(&self) -> Option<Option<Arc<HostPipeline>>> {
+    pub(crate) fn get(&self) -> Option<Option<Arc<T>>> {
         match &*self.read() {
             Slot::Empty => None,
             Slot::Failed => Some(None),
@@ -412,26 +448,13 @@ impl Made {
     }
 
     /// As `OnceLock::set`: the first value stays.
-    pub(crate) fn set(&self, value: Option<HostPipeline>) -> Result<(), Option<HostPipeline>> {
+    pub(crate) fn set(&self, value: Option<T>) -> Result<(), Option<T>> {
         let mut slot = self.write();
         if !matches!(*slot, Slot::Empty) {
             return Err(value);
         }
         *slot = value.map_or(Slot::Failed, |p| Slot::Made(Arc::new(p)));
         Ok(())
-    }
-
-    /// Empties it if it holds a made pipeline (not one that could not be
-    /// made).
-    fn take_made(&self) -> Option<Arc<HostPipeline>> {
-        let mut slot = self.write();
-        if !matches!(*slot, Slot::Made(_)) {
-            return None;
-        }
-        match std::mem::replace(&mut *slot, Slot::Empty) {
-            Slot::Made(p) => Some(p),
-            _ => None,
-        }
     }
 }
 
@@ -486,6 +509,8 @@ pub(crate) fn release_idle() {
                     if taken.len() >= 300 {
                         break;
                     }
+                    // A cheap first look; `take_idle` decides again under the
+                    // slot's write lock, where a draw's mark cannot slip past.
                     if now.saturating_sub(p.used.load(Ordering::Relaxed)) < idle || p.lasting() {
                         continue;
                     }
@@ -498,7 +523,7 @@ pub(crate) fn release_idle() {
                     if p.in_make.load(Ordering::Acquire) != 0 || p.maker.load(Ordering::SeqCst) != 0 {
                         continue;
                     }
-                    if let Some(made) = p.made.take_made() {
+                    if let Some(made) = p.made.take_idle(&p.used, now, idle) {
                         p.released.store(true, Ordering::Relaxed);
                         p.dropped_once.store(true, Ordering::Relaxed);
                         p.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -840,13 +865,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<Arc<HostPipeline>> {
             ASKED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(p));
         }
     }
-    // The second it was last asked for ([`release_idle`]); written only
-    // when it changes, so the draws of one second share the cache line.
+    // The second it was last asked for ([`release_idle`]), marked in the
+    // same lock as the look, so a release cannot empty the slot between them.
     let tick = TICK.load(Ordering::Relaxed);
-    if p.used.load(Ordering::Relaxed) != tick {
-        p.used.store(tick, Ordering::Relaxed);
+    if let Some(made) = p.made.get_marking(&p.used, tick) {
+        return made;
     }
-    if !p.made.is_set() {
+    {
         start(p, REQUESTED);
         match budgeted_wait(
             p.lasting(),
@@ -2736,18 +2761,46 @@ mod tests {
 
     #[test]
     fn made_slot_keeps_the_first_value_and_never_releases_a_failed_make() {
-        let slot = Made::new();
+        let slot = Made::<u32>::new();
+        let used = AtomicU32::new(0);
         assert!(slot.get().is_none(), "empty until set");
-        assert!(slot.take_made().is_none(), "nothing to release while empty");
+        assert!(slot.take_idle(&used, 1000, 600).is_none(), "nothing to release while empty");
         // A pipeline that could not be made is kept as `None`: never released
         // (a release would make the next draw try, and fail, again).
         assert!(slot.set(None).is_ok());
         assert!(matches!(slot.get(), Some(None)));
-        assert!(slot.take_made().is_none());
+        assert!(slot.take_idle(&used, 1000, 600).is_none());
         assert!(matches!(slot.get(), Some(None)), "a failed make stays");
         // As `OnceLock::set`: the first value stays, the second comes back.
         assert!(matches!(slot.set(None), Err(None)));
         assert!(slot.is_set());
+    }
+
+    /// The review's interleaving: the release thread read an old `used`,
+    /// then a draw marked its second and looked. The release decides again
+    /// under the write lock, so it keeps the pipeline; and a release that
+    /// wins the lock first leaves an empty slot the draw sees as such
+    /// (it has it made again), never a mark that is followed by an empty look.
+    #[test]
+    fn a_release_never_empties_the_slot_between_a_draws_mark_and_its_look() {
+        let (now, idle): (u32, u32) = (1000, 600);
+        let slot = Made::<u32>::new();
+        let used = AtomicU32::new(0);
+        assert!(slot.set(Some(7)).is_ok());
+        // Release looks first, without the lock: idle by the old mark.
+        assert!(now.saturating_sub(used.load(Ordering::Relaxed)) >= idle);
+        // A draw marks and looks.
+        assert!(matches!(slot.get_marking(&used, now), Some(Some(p)) if *p == 7));
+        // The release, under the write lock, sees the mark: kept.
+        assert!(slot.take_idle(&used, now, idle).is_none());
+        assert!(matches!(slot.get(), Some(Some(_))));
+        // Idle for real: released, and the next draw finds it empty.
+        assert!(slot.take_idle(&used, now + idle, idle).is_some());
+        assert!(slot.get_marking(&used, now + idle).is_none());
+        assert_eq!(used.load(Ordering::Relaxed), now + idle, "the mark is written even when empty");
+        // Made again: the mark just written keeps it from the next release.
+        assert!(slot.set(Some(8)).is_ok());
+        assert!(slot.take_idle(&used, now + idle + 10, idle).is_none());
     }
 
     #[test]
