@@ -274,4 +274,18 @@ mod tests {
         assert!(std::panic::catch_unwind(|| strict(|| panic!("making failed"))).is_err());
         assert!(!STRICT.with(std::cell::Cell::get), "back to normal placement after a panic");
     }
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_test_count_fault() -> i32;
+    }
+
+    /// The shim's heap counts when their allocation fails (fault injected in
+    /// `d3d12ma/shim.cpp`): no exception leaves the C++ side, nothing is
+    /// counted, and the counts work again after.
+    #[test]
+    fn a_failing_heap_count_returns_cleanly_and_counts_nothing() {
+        // SAFETY: a test function of the shim's with no arguments, no device.
+        // A bit a step: failed, nothing counted, counts again, taken off.
+        assert_eq!(unsafe { larp_d3d12ma_test_count_fault() }, 0b1111);
+    }
 }

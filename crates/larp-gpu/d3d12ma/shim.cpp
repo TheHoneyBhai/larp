@@ -21,11 +21,18 @@
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
+//
+// No C++ exception may leave a function here: they are called from Rust, where one is undefined
+// behaviour. Each `extern "C"` function is `noexcept` (a throw that got past the handling below
+// would end the process, defined), and what can throw (an allocation, the counts' map, the lock)
+// is caught where it happens, with what was made so far given back.
 #include "D3D12MemAlloc.h"
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <mutex>
+#include <new>
 #include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
@@ -41,6 +48,38 @@ struct Use {
 static std::mutex USE_LOCK;
 static std::unordered_map<ID3D12Heap*, Use> USE;
 
+// Tests only (`larp_d3d12ma_test_count_fault`): the next `count` fails as an allocation would.
+static std::atomic<bool> FAIL_NEXT_COUNT{false};
+
+// Adds a piece's bytes to its heap's count. False, with nothing counted, where that cannot be
+// done (no memory for the map's entry, the lock failing).
+static bool count(ID3D12Heap* heap, UINT64 len, int pool) noexcept {
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        if (FAIL_NEXT_COUNT.exchange(false)) throw std::bad_alloc();
+        Use& use = USE[heap];
+        use.used += len;
+        use.pool = pool;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Takes a piece's bytes off its heap's count (`find` and `erase` of a found entry do not throw;
+// only the lock could, and then the count stays high: a heap seen fuller, never a fault).
+static void uncount(ID3D12Heap* heap, UINT64 len) noexcept {
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        auto it = USE.find(heap);
+        if (it != USE.end()) {
+            it->second.used -= it->second.used < len ? it->second.used : len;
+            if (it->second.used == 0) USE.erase(it);
+        }
+    } catch (...) {
+    }
+}
+
 // What a texture holds as its private data: its piece, and what the counts above need when the
 // piece goes back. Only ever this object is set under `PIECE`.
 struct Holder final : IUnknown {
@@ -51,7 +90,7 @@ struct Holder final : IUnknown {
     int pool;
     std::atomic<ULONG> refs{1};
 
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
         if (!out) return E_POINTER;
         if (iid == __uuidof(IUnknown)) {
             AddRef();
@@ -61,18 +100,12 @@ struct Holder final : IUnknown {
         *out = nullptr;
         return E_NOINTERFACE;
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
-    ULONG STDMETHODCALLTYPE Release() override {
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs; }
+    // Never throws (the runtime calls it as the texture goes).
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
         const ULONG left = --refs;
         if (left == 0) {
-            if (pooled) {
-                std::lock_guard<std::mutex> g(USE_LOCK);
-                auto it = USE.find(heap);
-                if (it != USE.end()) {
-                    it->second.used -= it->second.used < len ? it->second.used : len;
-                    if (it->second.used == 0) USE.erase(it);
-                }
-            }
+            if (pooled) uncount(heap, len);
             piece->Release();
             delete this;
         }
@@ -92,7 +125,7 @@ static D3D12_HEAP_FLAGS holds(int target) {
 }
 
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) noexcept {
     *heaps = nullptr;
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
@@ -115,7 +148,19 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
         if (made.allocator) made.allocator->Release();
         return hr;
     }
-    *heaps = new Heaps(made);
+    *heaps = new (std::nothrow) Heaps(made);
+    if (!*heaps) {
+        for (D3D12MA::Pool* pool : made.pools) pool->Release();
+        made.allocator->Release();
+        return E_OUTOFMEMORY;
+    }
+    // Room for the counts of a run's heaps up front, so that a count seldom allocates
+    // (`count` handles it failing all the same).
+    try {
+        std::lock_guard<std::mutex> g(USE_LOCK);
+        USE.reserve(1024);
+    } catch (...) {
+    }
     return S_OK;
 }
 
@@ -161,7 +206,7 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 // `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how) noexcept {
     *texture = nullptr;
     *how = 0;
     const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -195,17 +240,25 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         piece->Release();
         return hr;
     }
-    Holder* holder = new Holder();
+    Holder* holder = new (std::nothrow) Holder();
+    if (!holder) {
+        (*texture)->Release();
+        *texture = nullptr;
+        piece->Release();
+        return E_OUTOFMEMORY;
+    }
     holder->piece = piece;
     holder->heap = piece->GetHeap();
     holder->len = piece->GetSize();
     holder->pooled = *how != 2;
     holder->pool = on_small ? 2 : target;
-    if (holder->pooled) {
-        std::lock_guard<std::mutex> g(USE_LOCK);
-        Use& use = USE[holder->heap];
-        use.used += holder->len;
-        use.pool = holder->pool;
+    if (holder->pooled && !count(holder->heap, holder->len, holder->pool)) {
+        // Nothing was counted, so nothing is to be taken off: the texture, then its piece, go.
+        holder->pooled = false;
+        (*texture)->Release();
+        *texture = nullptr;
+        holder->Release();
+        return E_OUTOFMEMORY;
     }
     hr = (*texture)->SetPrivateDataInterface(PIECE, holder);
     // The texture holds the piece now; where it does not, this gives the piece back.
@@ -225,7 +278,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                                            D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           UINT64* bytes, UINT32* how, UINT64* saved) noexcept {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -248,7 +301,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
-extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
+extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) noexcept {
     D3D12MA::Budget own = {};
     heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
@@ -260,14 +313,15 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
 // or not ours). `fuller`: another heap of its pool holds more and has the room of its piece left
 // (that room may be in pieces: a move may still find none).
 extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* used, UINT64* size,
-                                  UINT64* len, int* fuller) {
+                                  UINT64* len, int* fuller) noexcept {
     if (fuller) *fuller = 0;
     IUnknown* data = nullptr;
     UINT bytes = sizeof(data);
     if (FAILED(texture->GetPrivateData(PIECE, &bytes, &data)) || !data) return 0;
     Holder* holder = static_cast<Holder*>(data);
     int pooled = 0;
-    if (holder->pooled) {
+    // Only the lock can throw here: then the texture is reported as not placed in a pool (no move).
+    if (holder->pooled) try {
         std::lock_guard<std::mutex> g(USE_LOCK);
         auto it = USE.find(holder->heap);
         *heap = reinterpret_cast<UINT64>(holder->heap);
@@ -283,6 +337,9 @@ extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64*
                 break;
             }
         }
+    } catch (...) {
+        pooled = 0;
+        if (fuller) *fuller = 0;
     }
     data->Release();
     return pooled;
@@ -290,7 +347,7 @@ extern "C" int larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64*
 
 // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
 // `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
-extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) noexcept {
     *count = 0;
     *bytes = 0;
     for (D3D12MA::Pool* pool : heaps->pools) {
@@ -299,4 +356,26 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// Tests only: the counts' failure path. A count made to fail as an allocation would must return
+// (no exception), count nothing, and leave the next count and its taking off working.
+extern "C" int larp_d3d12ma_test_count_fault() noexcept {
+    ID3D12Heap* const heap = reinterpret_cast<ID3D12Heap*>(static_cast<std::uintptr_t>(0x1000));
+    auto counted = [&]() noexcept -> bool {
+        try {
+            std::lock_guard<std::mutex> g(USE_LOCK);
+            return USE.find(heap) != USE.end();
+        } catch (...) {
+            return true;
+        }
+    };
+    FAIL_NEXT_COUNT = true;
+    const bool failed = !count(heap, 4096, 0);
+    const bool none = !counted();
+    const bool then = count(heap, 4096, 0) && counted();
+    uncount(heap, 4096);
+    const bool gone = !counted();
+    // A bit for each step that held (15: all), so that a failing test says which.
+    return (failed ? 1 : 0) | (none ? 2 : 0) | (then ? 4 : 0) | (gone ? 8 : 0);
 }

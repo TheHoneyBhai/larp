@@ -6,7 +6,13 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    // MSVC: C++ exceptions with unwinding (destructors run as one passes), and C functions assumed
+    // not to throw. Without it a lock held when `shim.cpp` catches an exception stays held.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        build.flag("/EHsc");
+    }
+    build
         .cpp(true)
         .std("c++17")
         .include("d3d12ma")

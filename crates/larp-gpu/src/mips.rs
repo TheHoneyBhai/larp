@@ -1900,15 +1900,10 @@ pub(crate) fn compact(most: u64) {
     if !quiet {
         return;
     }
-    // Kept textures in under-half-full heaps, with their heap, piece and
-    // the heap's bytes taken.
-    let sparse_kept: Vec<(u64, Name, Arc<Hosted>, crate::texheap::Where)> = kept
-        .into_iter()
-        .filter_map(|(since, name, h)| {
-            let w = h.made().and_then(|t| where_is(t, false))?;
-            sparse(&w).then_some((since, name, h, w))
-        })
-        .collect();
+    // Kept textures in under-half-full heaps (whether they go is decided
+    // after the moves, step 3).
+    let sparse_kept: Vec<(u64, Name, Arc<Hosted>)> =
+        kept.into_iter().filter(|(_, _, h)| h.made().and_then(|t| where_is(t, false)).is_some_and(|w| sparse(&w))).collect();
     let mut made: Vec<(u64, Arc<Hosted>, Arc<Hosted>, u64, u64)> = Vec::new();
     let mut picks: Vec<((u64, u64), Arc<Hosted>)> = candidates
         .into_iter()
@@ -1989,16 +1984,22 @@ pub(crate) fn compact(most: u64) {
             MOVES[0].fetch_add(1, Relaxed);
             MOVES[1].fetch_add(bytes, Relaxed);
         }
-        // A kept texture is dropped only where that lets its heap go: the
-        // heap's other pieces all moved out.
-        let pieces: Vec<(u64, u64, u64)> = sparse_kept.iter().map(|(_, _, _, w)| (w.heap, w.len, w.used)).collect();
+        // A kept texture is dropped only where that lets its heap go: of the
+        // textures still kept, where their heaps stand now (after this
+        // pass's new textures were placed, some perhaps in those heaps),
+        // the heap's other pieces all moved out.
+        let still: Vec<(u64, Name, crate::texheap::Where)> = sparse_kept
+            .into_iter()
+            .filter(|(since, name, hosted)| {
+                m.store.kept.get(since) == Some(name) && m.store.by_name.get(name).is_some_and(|s| Arc::ptr_eq(&s.hosted, hosted))
+            })
+            .filter_map(|(since, name, hosted)| Some((since, name, hosted.made().and_then(|t| where_is(t, false))?)))
+            .collect();
+        let pieces: Vec<(u64, u64, u64)> = still.iter().map(|(_, _, w)| (w.heap, w.len, w.used)).collect();
         let empty = emptied(&pieces, &moved_out);
         let store = &mut m.store;
-        for (since, name, hosted, w) in sparse_kept {
+        for (since, name, w) in still {
             if !empty.contains(&w.heap) {
-                continue;
-            }
-            if store.kept.get(&since) != Some(&name) || !store.by_name.get(&name).is_some_and(|s| Arc::ptr_eq(&s.hosted, &hosted)) {
                 continue;
             }
             store.kept.remove(&since);
@@ -2050,8 +2051,9 @@ fn pass<K: Ord + Copy, T>(
 }
 
 /// The heaps that a pass leaves empty once their kept textures go:
-/// `kept` is each kept texture's (heap, piece, heap's bytes taken),
-/// `moved_out` the bytes moved out of each heap.
+/// `kept` is each kept texture's (heap, piece, heap's bytes taken after
+/// the pass placed its new textures), `moved_out` the bytes moved out of
+/// each heap.
 fn emptied(kept: &[(u64, u64, u64)], moved_out: &HashMap<u64, u64>) -> BTreeSet<u64> {
     let mut by_heap: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
     for &(heap, len, used) in kept {
@@ -2133,6 +2135,20 @@ mod packer_tests {
         let kept = [(1, 4 * mb, 10 * mb), (2, 4 * mb, 10 * mb), (3, 3 * mb, 5 * mb), (3, 2 * mb, 5 * mb)];
         let moved_out = HashMap::from([(1, 6 * mb)]);
         assert_eq!(emptied(&kept, &moved_out).into_iter().collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn a_kept_only_heap_that_receives_a_move_keeps_its_mips() {
+        let mb = 1u64 << 20;
+        // Heap 1 held only 12 MB of kept mips; the pass moved a 4 MB live
+        // texture into it from heap 2. Counted after the placement, heap 1
+        // holds 16 MB: it stays, and so do its mips.
+        let kept = [(1, 8 * mb, 16 * mb), (1, 4 * mb, 16 * mb)];
+        let moved_out = HashMap::from([(2, 4 * mb)]);
+        assert!(emptied(&kept, &moved_out).is_empty());
+        // Counted before it (the old way), the mips would have gone.
+        let before = [(1, 8 * mb, 12 * mb), (1, 4 * mb, 12 * mb)];
+        assert_eq!(emptied(&before, &moved_out).into_iter().collect::<Vec<_>>(), [1]);
     }
 }
 
