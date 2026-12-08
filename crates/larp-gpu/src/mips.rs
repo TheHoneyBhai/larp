@@ -1812,7 +1812,7 @@ pub(crate) fn kept_bytes() -> u64 {
 // Moves: packing the streamed textures' heaps.
 
 /// Since the start: handles' textures moved into fuller heaps and their
-/// bytes; moves stopped as no heap there had room; moves given up as the
+/// bytes; tries that found no room in a heap there is; moves given up as the
 /// heap found was no fuller: skipped before making (3) and made, then
 /// thrown away (4).
 static MOVES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -1840,16 +1840,25 @@ pub(crate) fn moves() -> [u64; 5] {
 /// micro stutters as a scene with new textures came in): the candidates
 /// under the lock; where they lie, and the new textures, without it; the
 /// exchanges under it, each only if the handle still shows the texture
-/// picked and has no change open. No move while the title streams: more
+/// picked and has no change open. Nothing while the title streams: more
 /// than `BUSY_CHANGES` changes open, and for `QUIET` after.
+///
+/// A call tries up to `TRIES` candidates, going on from where the call
+/// before stopped ([`pass`]), so the same few that cannot move do not hold
+/// up the rest. A kept texture of an under-half-full heap is dropped only
+/// when the moves leave its heap with nothing else ([`emptied`]): then the
+/// heap goes.
 pub(crate) fn compact(most: u64) {
     use crate::texheap::{strict, where_is};
-    /// The most moves a call makes.
-    const MOVES_MOST: usize = 32;
+    /// The most candidates a call tries.
+    const TRIES: usize = 32;
     /// Changes open at once that mean the title is streaming.
     const BUSY_CHANGES: usize = 4;
     const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
     static BUSY_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    /// Where the last pass stopped in its sorted candidates: the next one
+    /// starts after it ([`pass`]).
+    static CURSOR: Mutex<Option<(u64, u64)>> = Mutex::new(None);
     let sparse = |w: &crate::texheap::Where| w.size > 0 && w.used * 2 <= w.size;
     // 1. Under the lock: kept textures, and the handles that may move.
     let (kept, candidates, busy) = with_mips(|m| {
@@ -1879,10 +1888,8 @@ pub(crate) fn compact(most: u64) {
         }
         (kept, candidates, open > BUSY_CHANGES)
     });
-    // 2. Without it: where they lie; the new textures.
-    let sparse_kept: Vec<(u64, Name, Arc<Hosted>)> =
-        kept.into_iter().filter(|(_, _, h)| h.made().and_then(|t| where_is(t, false)).is_some_and(|w| sparse(&w))).collect();
-    let mut made: Vec<(u64, Arc<Hosted>, Arc<Hosted>, u64)> = Vec::new();
+    // 2. Without it, and only while the title is quiet: where they lie; the
+    // new textures.
     let quiet = {
         let mut at = BUSY_AT.lock().unwrap_or_else(|e| e.into_inner());
         if busy {
@@ -1890,66 +1897,68 @@ pub(crate) fn compact(most: u64) {
         }
         at.is_none_or(|t| t.elapsed() >= QUIET)
     };
-    if quiet {
-        let mut picks: Vec<(u64, u64, Arc<Hosted>)> = candidates
-            .into_iter()
-            .filter_map(|(handle, old)| {
-                let w = old.made().and_then(|t| where_is(t, false))?;
-                sparse(&w).then(|| (w.used * 1000 / w.size, handle, old))
-            })
-            .collect();
-        picks.sort_unstable_by_key(|p| (p.0, p.1));
-        let mut moved = 0u64;
-        for (_, handle, old) in picks.into_iter().take(MOVES_MOST) {
-            if moved >= most {
-                break;
-            }
-            let Some(from) = old.made().and_then(|t| where_is(t, true)) else { continue };
-            // No heap of its pool fuller with its room: none to make.
-            if !from.fuller {
-                MOVES[3].fetch_add(1, Relaxed);
-                continue;
-            }
-            let Some(shape) = with_mips(|m| {
-                let r = record_in(&mut m.slots, handle).ok()?;
-                r.shown.as_ref().filter(|(_, _, h)| Arc::ptr_eq(h, &old)).map(|(_, s, _)| s.clone())
-            }) else {
-                continue;
-            };
-            let Some(new) = Hosted::for_handle(&shape) else { continue };
-            let Some(texture) = strict(|| new.texture(crate::texevents::Maker::Drain).cloned()) else {
-                MOVES[2].fetch_add(1, Relaxed);
-                break;
-            };
-            let Some(to) = where_is(&texture, false) else { continue };
-            // The heap it went to held more than the one it leaves (before it).
-            if to.heap == from.heap || to.used.saturating_sub(to.len) <= from.used {
-                MOVES[4].fetch_add(1, Relaxed);
-                continue;
-            }
-            moved += from.len;
-            made.push((handle, old, new, from.len));
-        }
+    if !quiet {
+        return;
     }
+    // Kept textures in under-half-full heaps, with their heap, piece and
+    // the heap's bytes taken.
+    let sparse_kept: Vec<(u64, Name, Arc<Hosted>, crate::texheap::Where)> = kept
+        .into_iter()
+        .filter_map(|(since, name, h)| {
+            let w = h.made().and_then(|t| where_is(t, false))?;
+            sparse(&w).then_some((since, name, h, w))
+        })
+        .collect();
+    let mut made: Vec<(u64, Arc<Hosted>, Arc<Hosted>, u64, u64)> = Vec::new();
+    let mut picks: Vec<((u64, u64), Arc<Hosted>)> = candidates
+        .into_iter()
+        .filter_map(|(handle, old)| {
+            let w = old.made().and_then(|t| where_is(t, false))?;
+            sparse(&w).then(|| ((w.used * 1000 / w.size, handle), old))
+        })
+        .collect();
+    picks.sort_unstable_by_key(|p| p.0);
+    let from_key = *CURSOR.lock().unwrap_or_else(|e| e.into_inner());
+    let next = pass(&picks, from_key, TRIES, most, |&(_, handle), old| {
+        let Some(from) = old.made().and_then(|t| where_is(t, true)) else { return Tried::Passed };
+        // No heap of its pool fuller with its room (in all, perhaps in
+        // pieces): none to make.
+        if !from.fuller {
+            MOVES[3].fetch_add(1, Relaxed);
+            return Tried::Passed;
+        }
+        let Some(shape) = with_mips(|m| {
+            let r = record_in(&mut m.slots, handle).ok()?;
+            r.shown.as_ref().filter(|(_, _, h)| Arc::ptr_eq(h, old)).map(|(_, s, _)| s.clone())
+        }) else {
+            return Tried::Passed;
+        };
+        let Some(new) = Hosted::for_handle(&shape) else { return Tried::Passed };
+        // No room in a heap there is, for this one: the next may be of
+        // another pool, or smaller.
+        let Some(texture) = strict(|| new.texture(crate::texevents::Maker::Drain).cloned()) else {
+            MOVES[2].fetch_add(1, Relaxed);
+            return Tried::NoRoom;
+        };
+        let Some(to) = where_is(&texture, false) else { return Tried::Passed };
+        // The heap it went to held more than the one it leaves (before it).
+        if to.heap == from.heap || to.used.saturating_sub(to.len) <= from.used {
+            MOVES[4].fetch_add(1, Relaxed);
+            return Tried::Passed;
+        }
+        made.push((handle, old.clone(), new, from.len, from.heap));
+        Tried::Moved(from.len)
+    });
+    *CURSOR.lock().unwrap_or_else(|e| e.into_inner()) = next;
     if sparse_kept.is_empty() && made.is_empty() {
         return;
     }
-    // 3. Under the lock: the kept ones dropped, the exchanges.
+    // 3. Under the lock: the exchanges; then the kept ones of the heaps
+    // that are then empty.
     with_mips(|m| {
         let frame = crate::frame::current();
-        let store = &mut m.store;
-        for (since, name, hosted) in sparse_kept {
-            if store.kept.get(&since) != Some(&name) || !store.by_name.get(&name).is_some_and(|s| Arc::ptr_eq(&s.hosted, &hosted)) {
-                continue;
-            }
-            store.kept.remove(&since);
-            let Some(s) = store.by_name.remove(&name) else { continue };
-            store.kept_bytes = store.kept_bytes.saturating_sub(s.bytes);
-            store.going.push_back((crate::host::started(), frame, s.bytes));
-            add(DROPPED, 1);
-            add(DROPPED_BYTES, s.bytes);
-        }
-        for (handle, old, new, bytes) in made {
+        let mut moved_out: HashMap<u64, u64> = HashMap::new();
+        for (handle, old, new, bytes, from_heap) in made {
             let Ok(r) = record_in(&mut m.slots, handle) else { continue };
             if !r.changes.is_empty() {
                 continue;
@@ -1976,21 +1985,168 @@ pub(crate) fn compact(most: u64) {
                 s.hosted = new.clone();
             }
             r.shown = Some((first, shape, new));
+            *moved_out.entry(from_heap).or_default() += bytes;
             MOVES[0].fetch_add(1, Relaxed);
             MOVES[1].fetch_add(bytes, Relaxed);
+        }
+        // A kept texture is dropped only where that lets its heap go: the
+        // heap's other pieces all moved out.
+        let pieces: Vec<(u64, u64, u64)> = sparse_kept.iter().map(|(_, _, _, w)| (w.heap, w.len, w.used)).collect();
+        let empty = emptied(&pieces, &moved_out);
+        let store = &mut m.store;
+        for (since, name, hosted, w) in sparse_kept {
+            if !empty.contains(&w.heap) {
+                continue;
+            }
+            if store.kept.get(&since) != Some(&name) || !store.by_name.get(&name).is_some_and(|s| Arc::ptr_eq(&s.hosted, &hosted)) {
+                continue;
+            }
+            store.kept.remove(&since);
+            let Some(s) = store.by_name.remove(&name) else { continue };
+            store.kept_bytes = store.kept_bytes.saturating_sub(s.bytes);
+            store.going.push_back((crate::host::started(), frame, s.bytes));
+            add(DROPPED, 1);
+            add(DROPPED_BYTES, s.bytes);
         }
     });
 }
 
+/// What a try to move one candidate came to ([`pass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tried {
+    /// Moved: its bytes.
+    Moved(u64),
+    /// No heap there is had room for it.
+    NoRoom,
+    /// Not moved for another reason (no fuller heap, changed meanwhile).
+    Passed,
+}
+
+/// One pass of [`compact`] over its `picks` (sorted by key), from just
+/// after the key `after` (where the pass before stopped) round to the
+/// front: up to `tries` tries, until `most` bytes moved. A candidate with
+/// no room ends nothing: the next may be of another pool, or smaller.
+/// The key to start after next time; `None` when every pick was tried.
+fn pass<K: Ord + Copy, T>(
+    picks: &[(K, T)],
+    after: Option<K>,
+    tries: usize,
+    most: u64,
+    mut try_one: impl FnMut(&K, &T) -> Tried,
+) -> Option<K> {
+    let start = after.map_or(0, |k| picks.partition_point(|p| p.0 <= k));
+    let mut moved = 0u64;
+    let mut last = None;
+    for (n, (key, pick)) in picks[start..].iter().chain(&picks[..start]).enumerate() {
+        if n == tries || moved >= most {
+            return last;
+        }
+        last = Some(*key);
+        if let Tried::Moved(bytes) = try_one(key, pick) {
+            moved += bytes;
+        }
+    }
+    None
+}
+
+/// The heaps that a pass leaves empty once their kept textures go:
+/// `kept` is each kept texture's (heap, piece, heap's bytes taken),
+/// `moved_out` the bytes moved out of each heap.
+fn emptied(kept: &[(u64, u64, u64)], moved_out: &HashMap<u64, u64>) -> BTreeSet<u64> {
+    let mut by_heap: BTreeMap<u64, (u64, u64)> = BTreeMap::new();
+    for &(heap, len, used) in kept {
+        let e = by_heap.entry(heap).or_insert((0, used));
+        e.0 += len;
+    }
+    by_heap
+        .into_iter()
+        .filter(|&(heap, (kept_len, used))| kept_len + moved_out.get(&heap).copied().unwrap_or(0) >= used)
+        .map(|(heap, _)| heap)
+        .collect()
+}
+
+#[cfg(test)]
+mod packer_tests {
+    use super::{HashMap, Tried, emptied, pass};
+
+    #[test]
+    fn a_pool_with_no_room_does_not_stop_the_pass() {
+        // Pool A is full: its candidate finds no room. The next, of pool B,
+        // moves all the same.
+        let picks = [((1u64, 10u64), 'A'), ((2, 11), 'B')];
+        let mut moved = Vec::new();
+        let next = pass(&picks, None, 32, u64::MAX, |_, &pool| {
+            if pool == 'A' {
+                Tried::NoRoom
+            } else {
+                moved.push(pool);
+                Tried::Moved(1 << 20)
+            }
+        });
+        assert_eq!(moved, ['B']);
+        assert_eq!(next, None, "all tried: the next pass starts at the front");
+    }
+
+    #[test]
+    fn the_next_pass_starts_after_the_last_tried() {
+        let picks: Vec<(u64, u64)> = (0..10).map(|k| (k, k)).collect();
+        let mut tried = Vec::new();
+        // Three tries a pass, none moving: the first pass tries 0..3.
+        let next = pass(&picks, None, 3, u64::MAX, |&k, _| {
+            tried.push(k);
+            Tried::NoRoom
+        });
+        assert_eq!((tried.clone(), next), (vec![0, 1, 2], Some(2)));
+        // The next one goes on from 3, not the same three again.
+        tried.clear();
+        let next = pass(&picks, next, 3, u64::MAX, |&k, _| {
+            tried.push(k);
+            Tried::Passed
+        });
+        assert_eq!((tried.clone(), next), (vec![3, 4, 5], Some(5)));
+        // Near the end it goes round to the front.
+        tried.clear();
+        let next = pass(&picks, Some(8), 3, u64::MAX, |&k, _| {
+            tried.push(k);
+            Tried::Passed
+        });
+        assert_eq!((tried, next), (vec![9, 0, 1], Some(1)));
+    }
+
+    #[test]
+    fn a_pass_stops_at_its_bytes() {
+        let picks: Vec<(u64, u64)> = (0..10).map(|k| (k, k)).collect();
+        let mut tried = 0;
+        let next = pass(&picks, None, 32, 2 << 20, |_, _| {
+            tried += 1;
+            Tried::Moved(1 << 20)
+        });
+        assert_eq!((tried, next), (2, Some(1)));
+    }
+
+    #[test]
+    fn kept_textures_go_only_where_their_heap_then_empties() {
+        let mb = 1u64 << 20;
+        // Heap 1: 10 MB taken, 4 kept, 6 moved out: empties.
+        // Heap 2: 10 MB taken, 4 kept, nothing moved: stays (kept stay too).
+        // Heap 3: only kept textures (3 + 2 of 5): empties.
+        let kept = [(1, 4 * mb, 10 * mb), (2, 4 * mb, 10 * mb), (3, 3 * mb, 5 * mb), (3, 2 * mb, 5 * mb)];
+        let moved_out = HashMap::from([(1, 6 * mb)]);
+        assert_eq!(emptied(&kept, &moved_out).into_iter().collect::<Vec<_>>(), [1, 3]);
+    }
+}
+
 /// Starts the thread that packs the streamed textures' heaps ([`compact`])
 /// once a second while those heaps hold more than 192 MB free, 64 MB a
-/// second at most; once a run. `LARP_TEX_COMPACT=0`: none.
+/// second at most; once a run. Opt-in until measured on more cards:
+/// `LARP_TEX_COMPACT=1`.
 pub(crate) fn packer() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
-        if std::env::var("LARP_TEX_COMPACT").as_deref() == Ok("0") {
+        if std::env::var("LARP_TEX_COMPACT").as_deref() != Ok("1") {
             return;
         }
+        tracing::info!("texture packer: on (LARP_TEX_COMPACT=1)");
         let spawned = std::thread::Builder::new().name("larp texture packer".into()).spawn(|| {
             let mut said = [0u64; 5];
             for second in 1u64.. {
@@ -2005,11 +2161,10 @@ pub(crate) fn packer() {
                     tracing::info!(
                         moved = now[0],
                         moved_mb = now[1] >> 20,
-                        stopped_no_room = now[2],
+                        no_room = now[2],
                         skipped_no_fuller = now[3],
                         thrown_away = now[4],
-                        "texture packer: streamed textures moved out of under-half-full heaps since the start \
-                         (LARP_TEX_COMPACT=0: off)"
+                        "texture packer: streamed textures moved out of under-half-full heaps since the start"
                     );
                 }
             }
