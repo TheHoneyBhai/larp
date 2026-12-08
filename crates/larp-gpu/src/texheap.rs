@@ -111,10 +111,16 @@ thread_local! {
 /// at all: a move of a texture into a fuller heap (`crate::mips` `compact`)
 /// must never make a heap.
 pub(crate) fn strict<R>(f: impl FnOnce() -> R) -> R {
+    /// Back to normal placement however `f` ends (a panic too).
+    struct Normal;
+    impl Drop for Normal {
+        fn drop(&mut self) {
+            STRICT.with(|s| s.set(false));
+        }
+    }
     STRICT.with(|s| s.set(true));
-    let r = f();
-    STRICT.with(|s| s.set(false));
-    r
+    let _normal = Normal;
+    f()
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -264,5 +270,8 @@ mod tests {
         });
         assert_eq!(inside, (true, false));
         assert!(!STRICT.with(std::cell::Cell::get), "back to normal placement after");
+        // A panic inside leaves it normal too.
+        assert!(std::panic::catch_unwind(|| strict(|| panic!("making failed"))).is_err());
+        assert!(!STRICT.with(std::cell::Cell::get), "back to normal placement after a panic");
     }
 }
